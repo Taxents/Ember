@@ -61,6 +61,10 @@ impl Client {
         self.session.read().unwrap().is_some()
     }
 
+    pub fn session(&self) -> Option<Session> {
+        self.session.read().unwrap().clone()
+    }
+
     pub fn set_session(&self, s: Option<Session>) {
         let mut session = self.session.write().unwrap();
         *session = s;

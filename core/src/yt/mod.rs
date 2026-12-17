@@ -8,5 +8,5 @@ pub mod session;
 pub mod uploads;
 
 pub use client::Client;
-pub use resolver::{Resolver, StreamInfo, VideoInfo};
+pub use resolver::{JsSolver, Resolver, StreamInfo, VideoInfo};
 pub use session::Session;

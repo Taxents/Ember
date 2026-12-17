@@ -304,12 +304,58 @@ fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|a| a.borrow_mut().as_mut().map(f))
 }
 
+struct WebSolver(signin::Solver);
+
+impl music_core::yt::JsSolver for WebSolver {
+    fn bg_snapshot(
+        &self,
+        interpreter_js: &str,
+        program: &str,
+        global_name: &str,
+    ) -> music_core::Result<String> {
+        self.0
+            .bg_snapshot(interpreter_js, program, global_name)
+            .map_err(music_core::Error::Net)
+    }
+
+    fn bg_mint(&self, integrity_token: &str, content_binding: &str) -> music_core::Result<String> {
+        self.0
+            .bg_mint(integrity_token, content_binding)
+            .map_err(music_core::Error::Net)
+    }
+
+    fn load_player(&self, player_id: &str, base_js: &str) -> music_core::Result<()> {
+        self.0
+            .load_player(player_id, base_js)
+            .map_err(music_core::Error::Net)
+    }
+
+    fn decipher(
+        &self,
+        player_id: &str,
+        sigs: &[String],
+        ns: &[String],
+    ) -> music_core::Result<(Vec<String>, Vec<String>)> {
+        self.0
+            .decipher(player_id, sigs, ns)
+            .map_err(music_core::Error::Net)
+    }
+}
+
 fn main() {
     logger::init();
     win::dpi_aware();
     log::info!("starting {}", env!("CARGO_PKG_VERSION"));
     let settings = Settings::load();
-    let resolver = Arc::new(Resolver::new());
+    let client = Arc::new(Client::from_disk());
+    let solver = Arc::new(WebSolver(signin::Solver::new(
+        music_core::paths::cache_dir(),
+    )));
+    let resolver = Arc::new(
+        Resolver::new()
+            .with_client(client.clone())
+            .with_solver(solver),
+    );
     video::init(resolver.clone());
     let engine = match Engine::new(resolver) {
         Ok(e) => e,
@@ -327,7 +373,7 @@ fn main() {
     let app = App {
         ui: ui.as_weak(),
         hwnd: None,
-        client: Arc::new(Client::from_disk()),
+        client,
         player: Player::new(engine),
         media: None,
         settings,
@@ -1248,5 +1294,42 @@ mod logger {
             let _ = log::set_boxed_logger(Box::new(FileLog(Mutex::new(f))));
             log::set_max_level(log::LevelFilter::Info);
         }
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    #[ignore]
+    fn resolves_and_downloads_full_track_past_1mb_cap() {
+        let solver = Arc::new(WebSolver(signin::Solver::new(
+            music_core::paths::cache_dir(),
+        )));
+        let resolver = Resolver::new().with_solver(solver);
+        let info = resolver.refresh("DglBWLAXRFE").expect("resolve failed");
+        eprintln!(
+            "Resolved itag={} len={:?}",
+            info.itag, info.content_length
+        );
+        let mut stream = music_core::audio::stream::HttpStream::open(
+            info.url,
+            info.content_length,
+            Box::new(|| Err(music_core::Error::Net("no refresh in test".into()))),
+        )
+        .expect("HttpStream::open failed");
+        let mut total = 0usize;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = stream.read(&mut buf).expect("stream read failed");
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        eprintln!("Downloaded full track: {total} bytes (expected {:?})", info.content_length);
+        assert!(total > 2_000_000, "expected >2MB, got {total}");
     }
 }

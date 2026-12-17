@@ -9,6 +9,9 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+
+pub mod solver;
+pub use solver::Solver;
 use std::sync::mpsc;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
