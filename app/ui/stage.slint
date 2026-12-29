@@ -3,8 +3,8 @@
 // warming with the midrange and catching the treble along the ceiling. Controls come up when the
 // mouse moves and go away again; Esc leaves.
 //
-// Everything that moves is driven by Rust's ~30 Hz meter while the song plays (`Ui.stage-light`,
-// `Ui.stage-ms`), never `animation-tick()`, so a paused or idle stage draws nothing at all.
+// Everything that moves is driven by Rust's meter while the song plays (`Ui.stage-light`,
+// `Ui.stage-ms`), never `animation-tick()`, so a paused or idle window draws nothing at all.
 
 import { Theme, Icon, IconButton, ValueBar, Art, MiniVisualizer } from "widgets.slint";
 import { Ui, Fmt, StageLine, StageWord, StageSyl, StageLight } from "types.slint";
@@ -35,6 +35,18 @@ component Pool inherits Image {
     source: Ui.stage-glow;
     image-fit: fill;
     colorize: root.tint;
+}
+
+// A song's colours over the whole room, fading in as it takes over from the last one's.
+component Wash inherits Image {
+    in property <bool> on;
+    in property <float> level: 1;
+    property <float> shown: root.on && root.source.width > 0 ? 1 : 0;
+    animate shown { duration: 2200ms; easing: ease-in-out; }
+    width: 100%;
+    height: 100%;
+    image-fit: cover;
+    opacity: root.shown * root.level;
 }
 
 // A piece of a word (a syllable, or a letter of a held word), filling left to right with a soft
@@ -68,6 +80,7 @@ component StageSylView inherits Rectangle {
     if root.shine > 0.01: Rectangle {
         y: txt.y;
         for k in 4: Text {
+            accessible-role: none;
             x: root.size * 0.03 * cos(k * 90deg + 45deg);
             y: root.size * 0.03 * sin(k * 90deg + 45deg);
             text: root.syl.text;
@@ -79,7 +92,10 @@ component StageSylView inherits Rectangle {
         }
     }
 
+    // (Its line is what a screen reader hears: described one by one, the moving words would be
+    // described anew every frame.)
     txt := Text {
+        accessible-role: none;
         x: 0;
         y: -root.size * 0.07 * root.rise * (1 - 0.5 * root.rise);
         width: self.preferred-width;
@@ -179,6 +195,8 @@ component Waiting inherits HorizontalLayout {
 // (ahead a little brighter than behind), so the song reads as a passage, not a subtitle.
 component StageLyric inherits Rectangle {
     in property <StageLine> line;
+    accessible-role: text;
+    accessible-label: root.line.text;
     in property <int> index;
     in property <int> active;
     in property <length> size;
@@ -210,8 +228,9 @@ component StageLyric inherits Rectangle {
     in property <length> target;
     property <length> trail: root.target;
     animate trail {
-        duration: Ui.reduced-motion ? 0ms : 620ms + 40ms * clamp(root.away, 0, 5);
-        delay: Ui.reduced-motion ? 0ms : 55ms * clamp(root.away + 1, 0, 6);
+        // (Not while they arrive: then they're simply there.)
+        duration: Ui.reduced-motion || root.intro < 0.4 ? 0ms : 620ms + 40ms * clamp(root.away, 0, 5);
+        delay: Ui.reduced-motion || root.intro < 0.4 ? 0ms : 55ms * clamp(root.away + 1, 0, 6);
         easing: cubic-bezier(0.25, 0.9, 0.3, 1);
     }
 
@@ -227,11 +246,11 @@ component StageLyric inherits Rectangle {
             height: root.size * 0.5;
         }
         FlexboxLayout {
+            // Faded out entirely it isn't drawn (it still takes its place).
+            visible: root.fade > 0.004;
             alignment: root.line.agent == 1 ? end : start;
             spacing-vertical: root.s * 0.04;
             for w in root.line.words: StageWordView {
-                // Lines faded out entirely aren't drawn (they still take their place).
-                visible: root.fade > 0.004;
                 word: w;
                 fade: root.fade;
                 live: root.live;
@@ -568,33 +587,33 @@ component StageControls inherits Rectangle {
     }
 }
 
-export component Stage inherits Rectangle {
-    background: #0B0807;
-    clip: true;
+// The room everything stands in, the window's pages and the stage alike: the playing song's
+// artwork as light. Going on stage changes nothing behind it, the light only comes up.
+export component Room inherits Rectangle {
+    // Where the accent light falls: the stage's artwork.
+    in property <length> focus-x;
+    in property <length> focus-y;
+    in property <length> focus-size;
     property <StageLight> light: Ui.stage-light;
     property <float> motion: Ui.reduced-motion ? 0 : 1;
     property <float> t: root.light.phase * root.motion;
-
-    // ---- the composition --------------------------------------------------------------------
-
-    property <bool> has-lyrics: Ui.stage-lines.length > 0;
-    property <bool> synced: root.has-lyrics && Ui.stage-lines[0].start >= 0;
-    property <bool> portrait: root.width < root.height * 1.15;
-    // Artwork and title on the left, lyrics on the right; no lyrics, the artwork takes the middle.
-    property <length> art-size: !root.has-lyrics ? min(root.height * 0.5, root.width * 0.36)
-        : root.portrait ? min(root.width * 0.24, root.height * 0.15)
-        : min(root.height * 0.42, root.width * 0.25);
-    property <length> art-x: !root.has-lyrics ? (root.width - root.art-size) / 2 : root.width * (root.portrait ? 0.08 : 0.075);
-    property <length> art-y: !root.has-lyrics ? (root.height - root.art-size) / 2 - root.height * 0.07
-        : root.portrait ? root.height * 0.07
-        : (root.height - root.art-size) / 2 - root.height * 0.05;
-    animate art-size, art-x, art-y { duration: 900ms; easing: cubic-bezier(0.2, 0.9, 0.25, 1); }
-    property <length> lyrics-x: root.portrait ? root.width * 0.08 : root.width * 0.4;
-    property <length> lyrics-w: root.portrait ? root.width * 0.84 : root.width * 0.52;
-    // Where the sung line sits.
-    property <length> anchor: root.height * (root.portrait ? 0.46 : 0.4);
-    property <length> lyric-size: clamp(min(root.height * 0.058, root.lyrics-w * 0.072), 30px, 78px);
-    property <length> title-size: clamp(root.height * 0.03, 18px, 34px);
+    // 0 behind the window's pages, 1 on stage.
+    property <float> up: Ui.stage-open ? 1 : 0;
+    animate up { duration: 900ms * root.motion; easing: ease-in-out; }
+    // Behind the pages the lamps rest lower and swing further: under the glass, the stage's own
+    // swing would hardly show.
+    property <float> rest: 0.55 + 0.1 * root.up;
+    property <float> swing: 2.6 - 2.35 * root.up;
+    // On stage the music lights the room's own colours instead: the beat and how loud it is all of
+    // it together, and bass, voices and treble a part each, gently (more, and the room seems to
+    // sway behind the words). The lamps hold nearly still there, spread so wide that the light
+    // seems to come from nowhere.
+    property <float> all: 0.02 + 0.42 * root.light.beat + 0.2 * root.light.level + 0.14 * root.light.loud;
+    property <float> spread: 1 + 0.6 * root.up;
+    property <length> fx: root.focus-x;
+    property <length> fy: root.focus-y;
+    property <length> fsize: root.focus-size;
+    animate fx, fy, fsize { duration: 900ms * root.motion; easing: cubic-bezier(0.2, 0.9, 0.25, 1); }
 
     // Which way the room is lit: the main light's corner, by `layout`.
     property <int> layout: Ui.stage-look.layout;
@@ -606,13 +625,26 @@ export component Stage inherits Rectangle {
     // The atmosphere: the artwork as a field of soft colour (and the artist, when there's a
     // photo), in two slots so a new song's fades in over the old. It holds still: drifting a
     // pixel or two a second, it would step from pixel to pixel rather than glide.
-    for k in 2: Image {
-        width: root.width;
-        height: root.height;
+    for k in 2: Wash {
         source: k == 0 ? Ui.stage-look.back-a : Ui.stage-look.back-b;
-        image-fit: cover;
-        opacity: Ui.stage-look.slot == k && self.source.width > 0 ? 1 : 0;
-        animate opacity { duration: 2200ms; easing: ease-in-out; }
+        on: Ui.stage-look.slot == k;
+    }
+    if root.up > 0: Rectangle {
+        for k in 2: Wash {
+            source: k == 0 ? Ui.stage-look.bass-a : Ui.stage-look.bass-b;
+            on: Ui.stage-look.slot == k;
+            level: root.up * min(1, root.all + 0.24 * root.light.low);
+        }
+        for k in 2: Wash {
+            source: k == 0 ? Ui.stage-look.voice-a : Ui.stage-look.voice-b;
+            on: Ui.stage-look.slot == k;
+            level: root.up * min(1, root.all + 0.24 * root.light.voice);
+        }
+        for k in 2: Wash {
+            source: k == 0 ? Ui.stage-look.air-a : Ui.stage-look.air-b;
+            on: Ui.stage-look.slot == k;
+            level: root.up * min(1, root.all + 0.24 * root.light.high);
+        }
     }
 
     // The fixtures: the main light from its corner, breathing with the bass and lifting a
@@ -621,43 +653,43 @@ export component Stage inherits Rectangle {
     Pool {
         cx: root.width * (root.kx + 0.05 * sin(root.t * 9deg));
         cy: root.height * (root.ky + 0.04 * cos(root.t * 7deg));
-        rw: root.width * (1.0 + 0.12 * root.light.bloom);
+        rw: root.width * root.spread * (1.0 + 0.12 * root.light.bloom);
         rh: self.rw * 0.78;
         light: Ui.stage-look.key;
-        opacity: 0.36 + 0.28 * root.light.bloom + 0.1 * root.light.pulse;
+        opacity: min(1, 0.36 * root.rest + root.swing * (0.28 * root.light.bloom + 0.1 * root.light.pulse));
     }
     Pool {
         cx: root.width * (1 - root.kx + 0.06 * sin(root.t * 6deg + 120deg));
         cy: root.height * (1 - root.ky + 0.05 * sin(root.t * 5deg));
-        rw: root.width * (0.72 + 0.08 * root.light.body);
+        rw: root.width * root.spread * (0.72 + 0.08 * root.light.body);
         rh: self.rw * 0.7;
         light: Ui.stage-look.fill;
-        opacity: 0.19 + 0.22 * root.light.body;
+        opacity: min(1, 0.19 * root.rest + root.swing * 0.22 * root.light.body);
     }
     Pool {
-        cx: root.art-x + root.art-size / 2 + root.width * 0.05 * sin(root.t * 13deg);
-        cy: root.art-y + root.art-size / 2 + root.height * 0.04 * cos(root.t * 11deg);
-        rw: root.art-size * (2.6 + 0.2 * root.light.body);
+        cx: root.fx + root.width * 0.05 * sin(root.t * 13deg);
+        cy: root.fy + root.height * 0.04 * cos(root.t * 11deg);
+        rw: root.fsize * root.spread * (2.6 + 0.2 * root.light.body);
         rh: self.rw;
         light: Ui.stage-look.accent;
-        opacity: 0.16 + 0.18 * root.light.body + 0.06 * root.light.air;
+        opacity: min(1, 0.16 * root.rest + root.swing * (0.18 * root.light.body + 0.06 * root.light.air));
     }
     Pool {
         cx: root.width * (0.5 + 0.12 * sin(root.t * 4deg));
         cy: root.height * 1.04;
         rw: root.width * 1.5;
-        rh: root.height * (0.55 + 0.06 * root.light.bloom);
+        rh: root.height * root.spread * (0.55 + 0.06 * root.light.bloom);
         light: Ui.stage-look.key;
-        opacity: 0.12 + 0.14 * root.light.bloom + 0.06 * root.light.pulse;
+        opacity: min(1, 0.12 * root.rest + root.swing * (0.14 * root.light.bloom + 0.06 * root.light.pulse));
     }
 
     // The ceiling: a lit band behind blinds and a strip light along the top edge, catching the
-    // treble as a faint shimmer.
-    Rectangle {
+    // treble as a faint shimmer. Off on stage, where a light on the edge draws the eye.
+    if root.up < 1: Rectangle {
         y: 0;
         height: root.height * 0.22;
         // Faded in the colours, not the element's opacity (which draws it offscreen).
-        property <float> lit: 0.55 + 0.45 * root.light.air;
+        property <float> lit: (1 - root.up) * (0.55 + 0.45 * root.light.air);
         background: @linear-gradient(180deg, Ui.stage-look.accent.with-alpha(0.16 * self.lit) 0%, Ui.stage-look.accent.with-alpha(0) 100%);
         Image {
             width: parent.width;
@@ -668,14 +700,14 @@ export component Stage inherits Rectangle {
             vertical-tiling: repeat;
         }
     }
-    Rectangle {
+    if root.up < 1: Rectangle {
         y: 0;
         height: 2px;
         background: @linear-gradient(90deg, #E9A15F00 0%, Ui.stage-look.accent.with-alpha(0.7) 50%, #E9A15F00 100%);
-        opacity: 0.35 + 0.65 * root.light.air;
+        opacity: (1 - root.up) * (0.35 + 0.65 * root.light.air);
     }
 
-    // Grain against banding, a vignette, and shade under the lyrics so they always read.
+    // Grain against banding, and a vignette that opens up in the loud parts.
     Image {
         width: parent.width;
         height: parent.height;
@@ -684,16 +716,52 @@ export component Stage inherits Rectangle {
         vertical-tiling: repeat;
     }
     Rectangle {
-        background: @radial-gradient(circle, #00000000 50%, #00000080 100%);
+        background: @radial-gradient(circle, #00000000 50%, #000000.with-alpha(0.5 - 0.2 * root.up * root.light.loud) 100%);
     }
-    if root.has-lyrics: Rectangle {
+
+    // Behind the pages it's seen through black glass; on stage there's none. On the way up it
+    // starts from as dark as the page's own glass left it.
+    Rectangle {
+        background: #050505.with-alpha(Ui.stage-open ? 0.83 * (1 - root.up) : 0.62);
+    }
+}
+
+export component Stage inherits Rectangle {
+    clip: true;
+    property <float> motion: Ui.reduced-motion ? 0 : 1;
+
+    // ---- the composition --------------------------------------------------------------------
+
+    property <bool> has-lyrics: Ui.stage-lines.length > 0;
+    property <bool> synced: root.has-lyrics && Ui.stage-lines[0].start >= 0;
+    property <bool> portrait: root.width < root.height * 1.15;
+    // Artwork and title on the left, lyrics on the right; no lyrics, the artwork takes the middle.
+    out property <length> art-size: !root.has-lyrics ? min(root.height * 0.5, root.width * 0.36)
+        : root.portrait ? min(root.width * 0.24, root.height * 0.15)
+        : min(root.height * 0.42, root.width * 0.25);
+    out property <length> art-x: !root.has-lyrics ? (root.width - root.art-size) / 2 : root.width * (root.portrait ? 0.08 : 0.075);
+    out property <length> art-y: !root.has-lyrics ? (root.height - root.art-size) / 2 - root.height * 0.07
+        : root.portrait ? root.height * 0.07
+        : (root.height - root.art-size) / 2 - root.height * 0.05;
+    animate art-size, art-x, art-y { duration: 900ms; easing: cubic-bezier(0.2, 0.9, 0.25, 1); }
+    property <length> lyrics-x: root.portrait ? root.width * 0.08 : root.width * 0.4;
+    property <length> lyrics-w: root.portrait ? root.width * 0.84 : root.width * 0.52;
+    // Where the sung line sits.
+    property <length> anchor: root.height * (root.portrait ? 0.46 : 0.4);
+    property <length> lyric-size: clamp(min(root.height * 0.058, root.lyrics-w * 0.072), 30px, 78px);
+    property <length> title-size: clamp(root.height * 0.03, 18px, 34px);
+
+    // Shade under the lyrics so they always read, drawn in as the stage opens or the lyrics come.
+    property <float> shade: Ui.stage-open && root.has-lyrics ? 1 : 0;
+    animate shade { duration: 900ms * root.motion; easing: ease-in-out; }
+    Rectangle {
         x: root.portrait ? 0px : root.lyrics-x - root.width * 0.12;
         y: root.portrait ? root.height * 0.24 : 0px;
         width: root.portrait ? root.width : root.width - self.x;
         height: root.portrait ? root.height - self.y : root.height;
         background: root.portrait
-            ? @linear-gradient(180deg, #0B080700 0%, #0B08076B 18%, #0B08077A 100%)
-            : @linear-gradient(90deg, #0B080700 0%, #0B08076B 22%, #0B08077A 100%);
+            ? @linear-gradient(180deg, #0B080700 0%, #0B0807.with-alpha(0.42 * root.shade) 18%, #0B0807.with-alpha(0.48 * root.shade) 100%)
+            : @linear-gradient(90deg, #0B080700 0%, #0B0807.with-alpha(0.42 * root.shade) 22%, #0B0807.with-alpha(0.48 * root.shade) 100%);
     }
 
     // ---- the song -----------------------------------------------------------------------------
@@ -799,6 +867,13 @@ export component Stage inherits Rectangle {
                 target: lines.y;
                 intro: column.intro;
                 init => {
+                    if (self.live && !self.line.background) || self.waiting {
+                        column.reached(self.y, self.height);
+                    }
+                }
+                // Once the lines are laid out, and when the window's size moves them: the column
+                // is placed by where the line really is.
+                changed y => {
                     if (self.live && !self.line.background) || self.waiting {
                         column.reached(self.y, self.height);
                     }

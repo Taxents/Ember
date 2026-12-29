@@ -1,23 +1,29 @@
-//! Ember: one window, the audio engine, and the YouTube Music client.
+//! Ember: one window, the audio engine, and the music service signed in to.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod account;
 mod albums;
 mod discord;
 mod edits;
 mod genres;
 mod images;
+mod import;
 mod library;
 mod listen;
 mod logos;
 mod lyric_view;
 mod menus;
 mod nav;
+mod output;
 mod pages;
 mod playback;
 mod queue_view;
 mod radio;
+#[cfg(debug_assertions)]
+mod rehearsal;
 mod rows;
+mod search;
 mod settings;
 mod stage;
 mod stats;
@@ -32,12 +38,14 @@ use images::Images;
 use music_core::audio::{Engine, Event};
 use music_core::lyrics;
 use music_core::player::{Player, Repeat};
+use music_core::service::{Client, LIKED, Service};
 use music_core::yt::model::*;
-use music_core::yt::{Client, Resolver, Session};
+use music_core::yt::{self, Resolver, Session};
+use output::Output;
 use pages::{Block, Extra, HeroPlay, Loaded, More};
 use settings::{SavedQueue, Settings};
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -138,7 +146,11 @@ struct App {
     ui: slint::Weak<AppWindow>,
     hwnd: Option<HWND>,
     client: Arc<Client>,
-    player: Player,
+    /// The services other than YouTube Music, for signing in to them.
+    spotify: Arc<spotify::Spotify>,
+    apple: Arc<apple::Apple>,
+    signing_in: account::SigningIn,
+    player: Player<Output>,
     media: Option<win::Media>,
     settings: Settings,
     images: Images,
@@ -243,6 +255,9 @@ struct App {
     /// Seek to this once the restored track starts.
     resume_at: Option<u64>,
     minimized: bool,
+    /// The display scale artwork was last asked for at, and whether it has changed since the
+    /// visible artwork was.
+    art_scale: Cell<(f32, bool)>,
     /// A pause (`false`) or resume (`true`) asked of the engine and when, shown until it's taken.
     toggled: Option<(bool, std::time::Instant)>,
     /// Runs while skips come quickly; when it ends, the song they stopped at plays.
@@ -290,6 +305,8 @@ struct App {
     offline_timer: Timer,
     /// The stage (the song full screen), and what it needs while it's up.
     stage: stage::Stage,
+    search: search::Field,
+    import: import::Import,
 }
 
 thread_local! {
@@ -343,21 +360,43 @@ impl music_core::yt::JsSolver for WebSolver {
 }
 
 fn main() {
+    #[cfg(debug_assertions)]
+    if let Ok(role) = std::env::var("EMBER_REHEARSE") {
+        return rehearsal::run(&role);
+    }
+    let restarted = std::env::args().any(|a| a == update::RESTARTED);
+    let show = || {
+        let _ = slint::invoke_from_event_loop(|| {
+            // Outside `with`: showing the window sends it messages at once.
+            if let Some(h) = with(|a| a.hwnd).flatten() {
+                win::show_window(h);
+            }
+        });
+    };
+    if !win::only_one(restarted, show) {
+        return;
+    }
     logger::init();
     win::dpi_aware();
     log::info!("starting {}", env!("CARGO_PKG_VERSION"));
     let settings = Settings::load();
-    let client = Arc::new(Client::from_disk());
+    let youtube = Arc::new(yt::Client::from_disk());
+    let deck = |kind| Arc::new(deck::Deck::new(kind, account::players_dir()));
+    let decks = [deck(&spotify::PLAYER), deck(&apple::PLAYER)];
+    let spotify = spotify::Spotify::from_disk(decks[0].clone());
+    let apple = apple::Apple::from_disk(decks[1].clone());
+    let client = Arc::new(Client::new(
+        youtube.clone(),
+        spotify.clone(),
+        apple.clone(),
+        settings.service,
+    ));
     let solver = Arc::new(WebSolver(signin::Solver::new(
         music_core::paths::cache_dir(),
     )));
-    let resolver = Arc::new(
-        Resolver::new()
-            .with_client(client.clone())
-            .with_solver(solver),
-    );
+    let resolver = Arc::new(Resolver::new().with_client(youtube).with_solver(solver));
     video::init(resolver.clone());
-    let engine = match Engine::new(resolver) {
+    let engine = match Engine::new(resolver, spotify.clone()) {
         Ok(e) => e,
         Err(e) => {
             log::error!("audio: {e}");
@@ -370,11 +409,59 @@ fn main() {
         settings.window.1,
     ));
 
-    let app = App {
+    let app = new_app(
+        &ui,
+        client,
+        (spotify, apple),
+        Output::new(engine, decks),
+        settings,
+    );
+    APP.with(|a| *a.borrow_mut() = Some(app));
+
+    wire(&ui);
+    with(|a| a.start());
+    forward_engine_events();
+    workers::spawn(images::prune_disk);
+    update::clean_up();
+    update::watch(update::show);
+    // Browser profiles hold Google cookies: only the one kept to renew a stored session stays
+    // (crashed sign-ins and earlier versions leave others).
+    let signed_in = with(|a| a.client.yt.signed_in()).unwrap_or(false);
+    workers::spawn(move || match signed_in {
+        true => signin::clean_up(&webview_dir()),
+        false => signin::forget(&webview_dir()),
+    });
+
+    // Window handle work needs the native window, which exists once the event loop runs.
+    let _ = slint::invoke_from_event_loop(|| {
+        with(|a| a.attach_window());
+    });
+    ui.run().expect("event loop");
+    with(|a| a.shutdown());
+    // Drop the app (and the engine's threads) here, not during thread-local teardown.
+    let app = APP.with(|a| a.borrow_mut().take());
+    drop(app);
+    if update::RESTART.load(std::sync::atomic::Ordering::Relaxed) {
+        update::restart();
+    }
+}
+
+/// The app as it starts, nothing loaded yet.
+fn new_app(
+    ui: &AppWindow,
+    client: Arc<Client>,
+    (spotify, apple): (Arc<spotify::Spotify>, Arc<apple::Apple>),
+    output: Output,
+    settings: Settings,
+) -> App {
+    App {
         ui: ui.as_weak(),
         hwnd: None,
         client,
-        player: Player::new(engine),
+        spotify,
+        apple,
+        signing_in: Default::default(),
+        player: Player::new(output),
         media: None,
         settings,
         images: Images::new(),
@@ -435,6 +522,7 @@ fn main() {
         account: None,
         resume_at: None,
         minimized: false,
+        art_scale: Cell::new((1.0, false)),
         toggled: None,
         skip_timer: Timer::default(),
         skip_pending: false,
@@ -453,7 +541,7 @@ fn main() {
         metrics_timer: Timer::default(),
         toast: Default::default(),
         play_report: None,
-        listens: Arc::new(stats::Log::load()),
+        listens: Default::default(),
         hearing: None,
         lyrics_opened: false,
         lyrics_moved_aside: false,
@@ -461,49 +549,33 @@ fn main() {
         offline: false,
         offline_timer: Timer::default(),
         stage: Default::default(),
-    };
-    APP.with(|a| *a.borrow_mut() = Some(app));
-
-    wire(&ui);
-    with(|a| a.start());
-    forward_engine_events();
-    workers::spawn(images::prune_disk);
-    update::clean_up();
-    update::watch(update::show);
-    // Browser profiles hold Google cookies: only the one kept to renew a stored session stays
-    // (crashed sign-ins and earlier versions leave others).
-    let signed_in = with(|a| a.client.signed_in()).unwrap_or(false);
-    workers::spawn(move || match signed_in {
-        true => signin::clean_up(&webview_dir()),
-        false => signin::forget(&webview_dir()),
-    });
-
-    // Window handle work needs the native window, which exists once the event loop runs.
-    let _ = slint::invoke_from_event_loop(|| {
-        with(|a| a.attach_window());
-    });
-    ui.run().expect("event loop");
-    with(|a| a.shutdown());
-    // Drop the app (and the engine's threads) here, not during thread-local teardown.
-    let app = APP.with(|a| a.borrow_mut().take());
-    drop(app);
-    if update::RESTART.load(std::sync::atomic::Ordering::Relaxed) {
-        update::restart();
+        search: Default::default(),
+        import: Default::default(),
     }
 }
 
 fn forward_engine_events() {
-    let rx = with(|a| a.player.engine.events().clone()).expect("app");
-    std::thread::Builder::new()
-        .name("engine-events".into())
-        .spawn(move || {
-            for e in rx {
-                let _ = slint::invoke_from_event_loop(move || {
-                    with(|a| a.on_engine(e));
-                });
-            }
-        })
-        .expect("spawn");
+    let all = with(|a| {
+        let o = &a.player.engine;
+        let [spotify, apple] = o.decks();
+        [
+            o.events().clone(),
+            spotify.events().clone(),
+            apple.events().clone(),
+        ]
+    });
+    for rx in all.expect("app") {
+        std::thread::Builder::new()
+            .name("engine-events".into())
+            .spawn(move || {
+                for e in rx {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with(|a| a.on_engine(e));
+                    });
+                }
+            })
+            .expect("spawn");
+    }
 }
 
 /// Connects every UI callback to the app.
@@ -529,30 +601,31 @@ fn wire(ui: &AppWindow) {
         with(|a| a.go(1));
     });
     g.on_search(|q| {
-        use music_core::yt::uploads::{Pasted, pasted};
-        // A pasted link opens what it points to.
-        let route = match pasted(&q) {
-            Some(Pasted::Video(id)) => Route {
-                kind: PageKind::Song,
-                id,
-                title: String::new(),
-            },
-            Some(Pasted::Playlist(id)) => Route {
-                kind: PageKind::Playlist,
-                id,
-                title: String::new(),
-            },
-            None => Route {
-                kind: PageKind::Search,
-                id: q.to_string(),
-                title: q.to_string(),
-            },
-        };
-        with(|a| a.navigate(route));
+        with(|a| a.search_for(&q));
     });
-    g.on_sign_in(|| {
-        with(|a| a.sign_in());
+    g.on_search_typed(|q| {
+        with(|a| a.search_typed(&q));
     });
+    g.on_suggestion_picked(|i| {
+        with(|a| a.suggestion_picked(i.max(0) as usize));
+    });
+    g.on_suggestion_removed(|i| {
+        with(|a| a.suggestion_removed(i.max(0) as usize));
+    });
+    g.on_sign_in(|service, id| {
+        with(|a| a.sign_in_with(service, &id));
+    });
+    g.on_sign_in_cancel(|| {
+        with(|a| a.sign_in_cancel());
+    });
+    g.on_copy_redirect(|| {
+        with(|a| {
+            if let Some(h) = a.hwnd {
+                win::copy_text(h, spotify::REDIRECT);
+            }
+        });
+    });
+    g.on_open_spotify_dashboard(|| win::open_url(spotify::DASHBOARD));
     g.on_context(|what, row, id, at| {
         with(|a| a.context(&what, row.max(0) as usize, id.to_string(), at));
     });
@@ -647,7 +720,7 @@ fn wire(ui: &AppWindow) {
         with(|a| {
             a.settings.song_accent = on;
             a.save_later();
-            a.accent_song();
+            a.light_song();
         });
     });
     g.on_listening_history_changed(|on| {
@@ -664,6 +737,8 @@ fn wire(ui: &AppWindow) {
         with(|a| {
             a.listens = Arc::new(stats::Log::default());
             stats::Log::clear();
+            a.settings.recent_searches.clear();
+            a.save_later();
             a.forget_pages(PageKind::Artists);
         });
     });
@@ -681,6 +756,7 @@ fn wire(ui: &AppWindow) {
     g.on_edit_reset(|| {
         with(|a| a.edit_reset());
     });
+    import::wire(&g);
     g.on_new_playlist(|| {
         with(|a| a.new_playlist(Vec::new()));
     });
@@ -883,7 +959,11 @@ impl App {
     }
 
     fn px(&self, logical: f32) -> u32 {
-        (logical * self.scale()).ceil() as u32
+        let scale = self.scale();
+        if self.art_scale.get().0 != scale {
+            self.art_scale.set((scale, true));
+        }
+        (logical * scale).ceil() as u32
     }
 
     fn start(&mut self) {
@@ -911,6 +991,7 @@ impl App {
         );
         g.set_discord(self.settings.discord);
         g.set_song_accent(self.settings.song_accent);
+        self.room_start();
         discord::set_enabled(self.settings.discord);
         g.set_panel_open(self.settings.panel_open);
         g.set_panel_tab(self.settings.panel_tab);
@@ -924,8 +1005,12 @@ impl App {
         self.set_volume(self.settings.volume);
         self.eq_changed();
 
+        self.use_service(self.settings.service);
         let q = SavedQueue::load();
-        if !q.tracks.is_empty() {
+        let ours = |t: &Track| {
+            radio::is_station(&t.video_id) || Service::of(&t.video_id) == self.settings.service
+        };
+        if !q.tracks.is_empty() && q.tracks.iter().all(ours) {
             let ids: Vec<String> = q.tracks.iter().map(|t| t.video_id.clone()).collect();
             for t in q.tracks {
                 self.known
@@ -1039,13 +1124,14 @@ impl App {
         self.ui().global::<Ui>().set_offline(true);
         self.offline_timer
             .start(TimerMode::Repeated, Duration::from_secs(10), || {
+                let site = with(|a| match a.client.service() {
+                    Service::YouTube => "https://music.youtube.com/",
+                    Service::Spotify => "https://open.spotify.com/",
+                    Service::Apple => "https://music.apple.com/",
+                });
+                let Some(site) = site else { return };
                 workers::run(
-                    || {
-                        music_core::net::agent()
-                            .head("https://music.youtube.com/")
-                            .call()
-                            .is_ok()
-                    },
+                    move || music_core::net::agent().head(site).call().is_ok(),
                     |ok| {
                         if ok {
                             with(|a| a.back_online());
@@ -1080,6 +1166,7 @@ impl App {
         self.minimized = true;
         self.video_sync();
         self.meter_timer.stop();
+        self.stage_hold();
         self.images.clear();
         let blank = |rows: &dyn rows::RowStore| {
             for i in 0..rows.count() {
@@ -1130,6 +1217,27 @@ impl App {
         self.minimized = false;
         self.video_sync();
         self.show_now_playing(self.player.engine.position().is_some_and(|p| !p.paused));
+        self.reload_art();
+    }
+
+    /// Asks for the visible artwork again: after it was dropped, or when the display's scale
+    /// changed while it was on its way (at startup, or between two screens) and what comes no
+    /// longer matches.
+    pub(crate) fn reload_art(&mut self) {
+        let px = self.px(BAR_ART);
+        if let Some(url) = self
+            .player
+            .current()
+            .and_then(|id| self.known.get(id))
+            .and_then(|t| images::url_for(&t.thumbs, px))
+            && let Some(img) = self.images.get(&url, px, image_loaded)
+        {
+            let ui = self.ui();
+            let g = ui.global::<Ui>();
+            let mut np = g.get_np();
+            np.art = img;
+            g.set_np(np);
+        }
         self.account_images();
         for i in 0..self.playlists.len() {
             self.sidebar_cover(i);
@@ -1146,7 +1254,7 @@ impl App {
                 self.card_shown(i, j);
             }
         }
-        for i in 0..self.queue_rows.row_count().min(15) {
+        for i in 0..self.queue_rows.row_count().min(30) {
             self.row_shown(1, i);
         }
     }
@@ -1302,6 +1410,91 @@ mod live_tests {
     use super::*;
     use std::io::Read;
 
+    /// YouTube Music, signed out.
+    pub(crate) fn guest() -> Client {
+        let deck = |kind| Arc::new(deck::Deck::new(kind, std::env::temp_dir()));
+        Client::new(
+            Arc::new(yt::Client::new(None)),
+            spotify::Spotify::from_disk(deck(&spotify::PLAYER)),
+            apple::Apple::from_disk(deck(&apple::PLAYER)),
+            Service::YouTube,
+        )
+    }
+
+    /// Signed out and knowing nothing of what you play, the song meant comes first.
+    #[test]
+    #[ignore]
+    fn searches_find_the_song_meant() {
+        let client = Arc::new(guest());
+        let mut wrong = Vec::new();
+        for (q, title, by) in [
+            ("in the night", "In The Night", "The Weeknd"),
+            ("in the night the weeknd", "In The Night", "The Weeknd"),
+            ("in the night weekend", "In The Night", "The Weeknd"),
+            ("often", "Often", "The Weeknd"),
+            ("starboy", "Starboy", "The Weeknd"),
+            ("after hours", "After Hours", "The Weeknd"),
+            ("blinding lights", "Blinding Lights", "The Weeknd"),
+            ("save your tears", "Save Your Tears", "The Weeknd"),
+            ("bohemian rhapsody", "Bohemian Rhapsody", "Queen"),
+            ("halo", "Halo", "Beyoncé"),
+            ("nights frank ocean", "Nights", "Frank Ocean"),
+            ("radiohead creep", "Creep", "Radiohead"),
+        ] {
+            let r = Route {
+                kind: PageKind::Search,
+                id: q.into(),
+                title: q.into(),
+            };
+            let l = pages::load(&client, &r, &[], &Default::default()).expect(q);
+            let song = l.blocks.iter().find_map(|b| match b {
+                pages::Block::Tracks { tracks, .. } => tracks.first().cloned(),
+                _ => None,
+            });
+            let top: Vec<String> = match l.blocks.first() {
+                Some(pages::Block::Shelf(s)) => s
+                    .items
+                    .iter()
+                    .map(|i| format!("{} – {}", i.title(), pages::names(&pages::artists_of(i))))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let t = song.unwrap_or_default();
+            eprintln!(
+                "{q:26} | {} – {} | cards: {top:?}",
+                t.title,
+                t.artist_line()
+            );
+            if search::plain(search::base(&t.title)) != search::plain(title)
+                || !t.artist_line().contains(by)
+            {
+                wrong.push(q);
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// Songs go on resolving after the hidden browser rested, and after it had to start over.
+    #[test]
+    #[ignore]
+    fn resolving_survives_a_rest_and_a_restart() {
+        let time = |r: &Resolver, id: &str| {
+            let t = std::time::Instant::now();
+            r.refresh(id).unwrap_or_else(|e| panic!("{id}: {e}"));
+            eprintln!("{id}: {} ms", t.elapsed().as_millis());
+        };
+        let solver = Arc::new(WebSolver(signin::Solver::new(
+            std::env::temp_dir().join("ember-solver-test"),
+        )));
+        let resolver = Resolver::new().with_solver(solver.clone());
+        time(&resolver, "DglBWLAXRFE");
+        time(&resolver, "fJ9rUzIMcZQ");
+        std::thread::sleep(Duration::from_secs(20));
+        time(&resolver, "DglBWLAXRFE");
+        solver.0.stop();
+        time(&resolver, "fJ9rUzIMcZQ");
+    }
+
     #[test]
     #[ignore]
     fn resolves_and_downloads_full_track_past_1mb_cap() {
@@ -1310,10 +1503,7 @@ mod live_tests {
         )));
         let resolver = Resolver::new().with_solver(solver);
         let info = resolver.refresh("DglBWLAXRFE").expect("resolve failed");
-        eprintln!(
-            "Resolved itag={} len={:?}",
-            info.itag, info.content_length
-        );
+        eprintln!("Resolved itag={} len={:?}", info.itag, info.content_length);
         let mut stream = music_core::audio::stream::HttpStream::open(
             info.url,
             info.content_length,
@@ -1329,7 +1519,10 @@ mod live_tests {
             }
             total += n;
         }
-        eprintln!("Downloaded full track: {total} bytes (expected {:?})", info.content_length);
+        eprintln!(
+            "Downloaded full track: {total} bytes (expected {:?})",
+            info.content_length
+        );
         assert!(total > 2_000_000, "expected >2MB, got {total}");
     }
 }

@@ -8,20 +8,23 @@
 //!
 //! Pausing never cuts the wave off: the callback plays on for [`FADE_MS`] while fading out,
 //! and fades in again on resume. A flush (seek, skip) can't fade what it drops, so the last
-//! sample heard decays to zero over the same time while the new audio fades in.
+//! sample heard decays to zero over the same time while the new audio fades in. So does a
+//! dropout (the ring ran dry).
 //!
 //! Synced starts (Listen Along): the engine can mark a ring frame as a gate with the instant it
 //! must be heard at. Audio before the gate plays as usual; at the gate the callback writes
 //! silence until the moment comes (from the device's own playback timestamps), then carries on.
-//! It never drops audio: a start that comes too late simply starts late.
+//! It never drops audio: a start that comes too late simply starts late, and a move asked for
+//! afterwards ([`Shared::ask_move`]) brings it into step (see [`super::slip`]).
 
 use super::clock;
 use super::eq::{Eq, SharedEq};
+use super::slip::Mover;
 use crate::{Error, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
 use rtrb::Consumer;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const CH: usize = 2;
@@ -33,6 +36,8 @@ pub const NO_GATE: u64 = u64::MAX;
 pub const HOLD: u64 = u64::MAX;
 /// Length of the pause, resume and flush fades.
 pub const FADE_MS: u32 = 8;
+/// A move of up to this much is a slip nobody hears; a larger one a jump or a pause.
+pub const SLIP_MS: u32 = 40;
 
 /// State shared between the engine and the callback.
 #[derive(Default)]
@@ -58,6 +63,10 @@ pub struct Shared {
     pub gate_when: AtomicU64,
     /// How late the last gate opened, ns (0: on time).
     pub gate_late: AtomicU64,
+    /// Frames to move what is heard by: forward (positive) or back. 0: nothing asked.
+    move_by: AtomicI64,
+    /// A move is asked for or under way.
+    moving: AtomicBool,
     /// Where ring frames are heard: frame `anchor_frame` at `anchor_ns`, and the ones after it
     /// one device frame apart. Written by the callback; `anchor_seq` is odd while it writes.
     anchor_seq: AtomicU64,
@@ -93,6 +102,16 @@ impl Shared {
     /// The ring frame waiting at a gate, if any.
     pub fn gate(&self) -> Option<u64> {
         Some(self.gate_frame.load(Ordering::SeqCst)).filter(|&f| f != NO_GATE)
+    }
+
+    /// Moves what is heard `frames` forward in the song (negative: back), without a click.
+    pub fn ask_move(&self, frames: i64) {
+        self.moving.store(frames != 0, Ordering::SeqCst);
+        self.move_by.store(frames, Ordering::SeqCst);
+    }
+
+    pub fn moving(&self) -> bool {
+        self.moving.load(Ordering::SeqCst)
     }
 
     /// (ring frame, the clock ns it is heard at), as of the last callback.
@@ -344,27 +363,30 @@ pub struct Render {
     tail: usize,
     /// [`Shared::flushes`] as last seen.
     flushes: u64,
+    mover: Mover,
+    /// Frames of silence left of a move back.
+    rest: usize,
+    /// The ring ran dry while audio was expected.
+    dry: bool,
 }
 
 /// Splits mono into four bands with one-pole low-passes at 150 Hz, 600 Hz and 2.5 kHz (each
 /// band is the difference between neighbours) and keeps each band's RMS.
-struct Meter {
+pub struct Meter {
     k: [f32; 3],
     lp: [f32; 3],
 }
 
 impl Meter {
-    fn new(rate: u32) -> Self {
+    pub fn new(rate: u32) -> Self {
         let k = [150.0f32, 600.0, 2500.0]
             .map(|f| 1.0 - (-2.0 * std::f32::consts::PI * f / rate.max(1) as f32).exp());
         Meter { k, lp: [0.0; 3] }
     }
 
-    fn measure(&mut self, buf: &[f32], out: &[AtomicU32; 4]) {
-        let frames = buf.len() / CH;
-        if frames == 0 {
-            return;
-        }
+    /// Each band's loudness over `buf` (stereo), bass first.
+    pub fn measure(&mut self, buf: &[f32]) -> [f32; 4] {
+        let frames = (buf.len() / CH).max(1);
         let mut sum = [0f32; 4];
         for f in buf.as_chunks::<CH>().0 {
             let x = (f[0] + f[1]) * 0.5;
@@ -381,9 +403,7 @@ impl Meter {
                 sum[i] += bands[i] * bands[i];
             }
         }
-        for i in 0..4 {
-            out[i].store((sum[i] / frames as f32).sqrt().to_bits(), Ordering::Relaxed);
-        }
+        sum.map(|s| (s / frames as f32).sqrt())
     }
 }
 
@@ -401,6 +421,9 @@ impl Render {
             last: [0.0; CH],
             tail: 0,
             flushes: 0,
+            mover: Mover::new(rate.max(1)),
+            rest: 0,
+            dry: false,
         }
     }
 
@@ -414,6 +437,18 @@ impl Render {
         delay: std::time::Duration,
     ) {
         let heard = clock::now_ns() + delay.as_nanos() as u64;
+        self.fill_at(data, dev_ch, shared, ring, heard);
+    }
+
+    /// Fills `data`, whose first frame is heard at `heard` ([`clock`] ns).
+    pub(crate) fn fill_at<T: SizedSample + FromSample<f32>>(
+        &mut self,
+        data: &mut [T],
+        dev_ch: usize,
+        shared: &Shared,
+        ring: &SharedConsumer,
+        heard: u64,
+    ) {
         let rate = self.rate as u64;
         let ns_per = |frames: usize| frames as u64 * 1_000_000_000 / rate;
         if shared.reset_eq.swap(false, Ordering::Relaxed) {
@@ -424,6 +459,10 @@ impl Render {
         if flushes != self.flushes {
             self.flushes = flushes;
             self.declick();
+            // What was to be moved is gone.
+            self.mover.cancel();
+            self.rest = 0;
+            shared.ask_move(0);
         }
         // Pausing plays on while it fades out, then stops taking audio.
         let fading_out = paused && self.fade > 0;
@@ -441,16 +480,27 @@ impl Render {
         if cons.is_none() && !paused {
             self.declick();
         }
+        if !paused && let Some(c) = cons.as_deref() {
+            self.begin_move(shared, c.slots() / CH);
+        }
         let total = data.len() / dev_ch;
         let mut done = 0;
         while done < total {
             let mut n = (total - done).min(STEP);
             let mut take = true;
-            if let Some(gate) = shared.gate() {
+            // Frames that may be taken from the ring.
+            let mut limit = usize::MAX;
+            if self.rest > 0 && !paused {
+                n = n.min(self.rest);
+                self.rest -= n;
+                take = false;
+            } else if let Some(gate) = shared.gate() {
                 let played = shared.played.load(Ordering::Relaxed);
                 if played < gate {
-                    n = n.min((gate - played) as usize);
+                    limit = (gate - played) as usize;
+                    n = n.min(limit);
                 } else {
+                    self.mover.cancel();
                     let when = shared.gate_when.load(Ordering::SeqCst);
                     let at = heard + ns_per(done);
                     if when == HOLD {
@@ -482,12 +532,43 @@ impl Render {
             }
             let out = &mut data[done * dev_ch..(done + n) * dev_ch];
             let src = if take { cons.as_deref_mut() } else { None };
-            self.segment(out, dev_ch, shared, src, take && !paused, paused);
-            done += n;
+            let left = self.segment(out, dev_ch, shared, src, limit, take && !paused, paused);
+            // Moving forward, the gate can come before the buffer's end: go on from there.
+            done += n - left;
+        }
+        if self.rest == 0 && !self.mover.busy() && shared.move_by.load(Ordering::SeqCst) == 0 {
+            shared.moving.store(false, Ordering::SeqCst);
         }
         // From the next frame on, frames are heard one after another from the end of this
         // buffer (until a gate, a pause or an underrun puts silence between).
         shared.set_anchor(shared.played.load(Ordering::Relaxed), heard + ns_per(total));
+    }
+
+    /// Starts a move that was asked for, with `queued` frames in the ring. A jump waits until
+    /// enough is queued; near a song's end it is dropped (the next start is timed anyway).
+    fn begin_move(&mut self, shared: &Shared, queued: usize) {
+        let by = shared.move_by.load(Ordering::SeqCst);
+        if by == 0 || self.mover.busy() || self.rest > 0 {
+            return;
+        }
+        let ahead = match shared.gate() {
+            Some(g) => g.saturating_sub(shared.played.load(Ordering::Relaxed)) as usize,
+            None => usize::MAX,
+        };
+        let frames = by.unsigned_abs() as usize;
+        if frames <= (self.rate * SLIP_MS / 1000) as usize {
+            self.mover.slip(by);
+        } else if by < 0 {
+            self.declick();
+            self.rest = frames;
+        } else if self.mover.can_jump(frames, queued.min(ahead)) {
+            self.mover.jump(frames);
+        } else if ahead == usize::MAX {
+            return;
+        }
+        let _ = shared
+            .move_by
+            .compare_exchange(by, 0, Ordering::SeqCst, Ordering::SeqCst);
     }
 
     /// What was heard stops here: the last frame decays away and what comes next fades in.
@@ -497,32 +578,52 @@ impl Render {
     }
 
     /// Writes `out` from the ring (`None`: silence). `expect`: a short read is an underrun.
-    /// `paused`: fading out.
+    /// `limit`: frames that may be taken. `paused`: fading out. Returns the frames of `out` it
+    /// left unwritten because the audio or the limit ended first.
+    #[allow(clippy::too_many_arguments)]
     fn segment<T: SizedSample + FromSample<f32>>(
         &mut self,
         out: &mut [T],
         dev_ch: usize,
         shared: &Shared,
         cons: Option<&mut Consumer<f32>>,
+        limit: usize,
         expect: bool,
         paused: bool,
-    ) {
-        let frames = out.len() / dev_ch;
+    ) -> usize {
+        let mut frames = out.len() / dev_ch;
+        let mut left = 0;
         let got = match cons {
             Some(c) => {
-                let n = (c.slots() / CH).min(frames);
-                let (a, _) = c.pop_partial_slice(&mut self.scratch[..n * CH]);
-                a.len() / CH
+                let r = self.mover.read(c, &mut self.scratch[..frames * CH], limit);
+                shared.played.fetch_add(r.used as u64, Ordering::Relaxed);
+                if r.got > 0 && r.got < frames {
+                    // The ring ran dry, or a move ended here: the rest comes next.
+                    left = frames - r.got;
+                    frames = r.got;
+                }
+                r.got
             }
             None => 0,
         };
-        shared.played.fetch_add(got as u64, Ordering::Relaxed);
-        if got < frames && expect && shared.expecting.load(Ordering::Relaxed) {
+        let out = &mut out[..frames * dev_ch];
+        if got == 0 && expect && shared.expecting.load(Ordering::Relaxed) {
             shared.underruns.fetch_add(1, Ordering::Relaxed);
+            // A dropout fades out and in like a pause instead of clicking.
+            if !self.dry {
+                self.declick();
+            }
+            self.dry = true;
+        } else if got > 0 {
+            self.dry = false;
         }
         let buf = &mut self.scratch[..got * CH];
         self.eq.process(&shared.eq, buf);
-        self.meter.measure(buf, &shared.levels);
+        if got > 0 {
+            for (out, l) in shared.levels.iter().zip(self.meter.measure(buf)) {
+                out.store(l.to_bits(), Ordering::Relaxed);
+            }
+        }
         let target = f32::from_bits(shared.volume.load(Ordering::Relaxed));
         ramp_gain(buf, self.gain.get_or_insert(target), target);
         self.apply_fade(got, paused);
@@ -538,6 +639,7 @@ impl Render {
             _ => [0.0; CH],
         };
         write_out(out, buf, dev_ch);
+        left
     }
 
     /// Fades the first `frames` of the scratch buffer out (`paused`) or in. Untouched at full
@@ -661,13 +763,18 @@ mod tests {
     fn gate_waits_with_silence_until_its_moment() {
         let (shared, ring, mut r) = ones(4000);
         // Frame 10 must be heard 10 ms (480 frames) after this buffer's first frame.
-        shared.set_gate(10, clock::now_ns() + 10_000_000);
+        let taken = clock::now_ns();
+        shared.set_gate(10, taken + 10_000_000);
         let mut out = vec![0f32; 2000 * 2];
         r.fill(&mut out, 2, &shared, &ring, Duration::ZERO);
+        let since = (clock::now_ns() - taken) as usize * 48 / 1_000_000;
         let first_after = out[20..].iter().position(|&s| s == 1.0).unwrap() / 2 + 10;
         assert!(out[..20].iter().all(|&s| s == 1.0));
-        // The callback starts a moment after `when` was taken: up to a few frames early.
-        assert!((470..=481).contains(&first_after), "{first_after}");
+        // The callback starts a moment after `when` was taken: early by no more than that.
+        assert!(
+            (479usize.saturating_sub(since)..=481).contains(&first_after),
+            "{first_after}, {since} late"
+        );
         assert!(out[first_after * 2..].iter().all(|&s| s == 1.0));
         assert_eq!(shared.gate(), None);
         // No audio was dropped: 10 before the gate, the rest after.
@@ -771,6 +878,33 @@ mod tests {
     }
 
     #[test]
+    fn a_dropout_fades_out_and_in() {
+        let (shared, ring, mut r) = ones(1000);
+        shared.expecting.store(true, Ordering::Relaxed);
+        let mut all = Vec::new();
+        let mut out = vec![0f32; 480 * 2];
+        // The third buffer runs dry 40 frames in; the fourth is dry throughout.
+        for _ in 0..4 {
+            r.fill(&mut out, 2, &shared, &ring, Duration::ZERO);
+            all.extend_from_slice(&out);
+        }
+        assert_eq!(shared.underruns.load(Ordering::Relaxed), 2);
+        assert_eq!(shared.played.load(Ordering::Relaxed), 1000);
+        let (mut p, c) = rtrb::RingBuffer::<f32>::new(1 << 12);
+        let _ = p.push_partial_slice(&[1.0; 960 * 2]);
+        r.fill(
+            &mut out,
+            2,
+            &shared,
+            &Arc::new(Mutex::new(c)),
+            Duration::ZERO,
+        );
+        all.extend_from_slice(&out);
+        assert!(largest_step(&all) < 0.01, "{}", largest_step(&all));
+        assert_eq!(all[all.len() - 1], 1.0);
+    }
+
+    #[test]
     #[cfg(target_arch = "x86_64")]
     fn denormals_become_zero_on_the_audio_thread() {
         std::thread::spawn(|| {
@@ -833,9 +967,7 @@ mod tests {
                     [s, s]
                 })
                 .collect();
-            let out: [AtomicU32; 4] = Default::default();
-            m.measure(&tone, &out);
-            out.map(|a| f32::from_bits(a.load(Ordering::Relaxed)))
+            m.measure(&tone)
         };
         let low = level(60.0);
         let high = level(8000.0);

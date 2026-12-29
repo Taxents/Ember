@@ -1,0 +1,341 @@
+<!doctype html>
+<html>
+<meta charset="utf-8">
+<title>Spotify</title>
+<script>
+'use strict';
+// Spotify's web player, with nothing on top: Ember says what to play and hears what happens.
+// The player takes no list of its own: a song is started over the Web API, and what follows it
+// goes into the account's queue shortly before it's due (nothing can be taken out of there).
+(() => {
+  const host = window.chrome.webview;
+  const post = (e, o) => host.postMessage(JSON.stringify({ e, ...o }));
+  const text = (x) => String((x && x.message) || x || '');
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  // The next song is handed over this long before the end (ms).
+  const AHEAD = 15000;
+  // A song that isn't heard by then never will be.
+  const PATIENCE = 20000;
+
+  let player = null, device = null, token = null, asking = [], volume = 1;
+  // The song asked for and the one to follow, by Ember's ids; which one was announced as
+  // playing, and what Spotify calls it (it may play another release of the same song).
+  let song = null, next = null, announced = null, uri = null;
+  // In Spotify's queue, to follow this song; and how many are there that nobody wants now.
+  let queued = null, leftover = 0;
+  // Counts songs, so an answer that comes late isn't taken for the one playing now.
+  let turn = 0, retries = 0, late = 0, due = 0;
+  // Asked for but not heard yet; whether to play at all; taken over by another device.
+  let starting = false, wanted = false, lost = false;
+  // Listen Along: a song is being got ready, or waits to be let go. Nothing is heard or said of it.
+  let held = false, spoil = null;
+  // Where to go once it's heard (ms), and where it was last.
+  let goal = null, was = { ms: 0, at: 0, playing: false, duration: 0 };
+
+  const full = (id) => 'spotify:track:' + id;
+  const is = (t, id) => !!id && (t.uri === full(id) || (t.linked_from && t.linked_from.uri === full(id)));
+  const now = () => Math.min(was.ms + (was.playing ? performance.now() - was.at : 0), was.duration || Infinity);
+
+  // Ember keeps the sign-in fresh; `stale` is one Spotify turned away.
+  const sign = (stale) => !stale && token ? Promise.resolve(token) : new Promise((r) => {
+    asking.push(r);
+    if (asking.length === 1) post('token', { stale });
+  });
+
+  async function api(method, path, body) {
+    let key = await sign();
+    for (let n = 0; ; n++) {
+      const r = await fetch('https://api.spotify.com/v1/me/player/' + path, {
+        method, headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+        body: body && JSON.stringify(body),
+      });
+      if (r.ok) return;
+      const said = ((await r.json().catch(() => null)) || {}).error || {};
+      const why = `HTTP ${r.status} ${said.reason || ''} ${said.message || ''}`;
+      if (n >= 4) throw new Error(why);
+      if (r.status === 401) {
+        // The sign-in lacks the permission: another key of the same kind won't have it either.
+        if (/scope/i.test(why) || n > 1) throw new Error('AUTHENTICATION ' + why);
+        key = await sign(key);
+      } else if (r.status === 429) {
+        const wait = Number(r.headers.get('Retry-After')) || 1;
+        if (wait > 5) throw new Error('BUSY ' + why);
+        await sleep(wait * 1000);
+      } else if (r.status === 404 || r.status >= 500) {
+        // A player that only just connected isn't known everywhere yet.
+        await sleep(400 * 2 ** n);
+      } else throw new Error(why);
+    }
+  }
+
+  const state = () => {
+    if (timed.on() && was.playing) timed.tell();
+    else if (announced) post('state', { id: announced, ms: now(), playing: was.playing, duration: was.duration });
+  };
+  const failed = (x) => {
+    if (held && spoil) { spoil(x); return; }
+    const id = song;
+    drop();
+    post('failed', { id, message: text(x) });
+  };
+
+  // Forgets the song, not what Spotify still holds.
+  function drop() {
+    turn++;
+    clearTimeout(late); clearTimeout(due);
+    if (queued) leftover++;
+    queued = announced = goal = null;
+    starting = wanted = false;
+    if (held) { held = false; spoil = null; player.setVolume(volume); }
+  }
+
+  // `again`: the song already announced, picked up where it broke off.
+  async function start(id, ms, again) {
+    drop();
+    const mine = turn;
+    song = id; announced = again ? id : null;
+    starting = wanted = true; lost = false;
+    late = setTimeout(() => { if (mine === turn) failed('TIMEOUT'); }, PATIENCE);
+    try {
+      await api('PUT', 'play?device_id=' + device, { uris: [full(id)], position_ms: Math.round(ms) });
+      if (mine === turn) look();
+    } catch (x) { if (mine === turn) failed(x); }
+  }
+
+  // The song is over, or Spotify went on to something nobody asked for.
+  function over() {
+    if (next) {
+      const id = next;
+      next = null; retries = 0;
+      start(id, 0);
+    } else {
+      drop();
+      song = uri = null;
+      player.pause();
+      post('finished');
+    }
+  }
+
+  function heard(id, t, s) {
+    clearTimeout(late);
+    song = announced = id;
+    uri = t.uri;
+    starting = false; retries = 0;
+    post('started', { id, duration: s.duration });
+    // Spotify's first word about a song comes before its sound does.
+    const mine = turn;
+    for (const ms of [700, 2000]) setTimeout(() => { if (mine === turn) look(); }, ms);
+  }
+
+  function changed(s) {
+    if (held) return;
+    if (!s) {
+      // Another device on the account took over.
+      if (announced && !starting) { was = { ...was, ms: now(), playing: false }; lost = true; clearTimeout(due); state(); }
+      return;
+    }
+    const t = s.track_window && s.track_window.current_track;
+    if (!t || !song) return;
+    const note = () => { was = { ms: s.position, at: performance.now(), playing: !s.paused, duration: s.duration }; };
+    if (starting) {
+      // Until the song asked for is there, this is about the one before.
+      if (s.paused || s.loading || (!is(t, song) && t.uri === uri)) return;
+      note();
+      if (announced) { starting = false; uri = t.uri; clearTimeout(late); } else heard(song, t, s);
+      if (!wanted) { player.pause(); return; }
+      if (goal !== null) { const ms = goal; goal = null; jump(ms); }
+    } else if (announced && t.uri === uri) {
+      // At its end Spotify stops at the start again.
+      if (s.paused && s.position === 0 && wanted && was.duration && now() > was.duration - 3000) return over();
+      note();
+    } else if (announced) {
+      if (queued && next === queued && is(t, next)) {
+        const id = next;
+        queued = next = null;
+        note();
+        turn++;
+        heard(id, t, s);
+      } else {
+        // Something left in Spotify's queue, or its own idea of what's next.
+        if (!queued) leftover = Math.max(0, leftover - 1);
+        else if (is(t, queued)) queued = null;
+        // So it isn't taken for the song about to start.
+        uri = t.uri;
+        return over();
+      }
+    } else return;
+    lost = false;
+    plan();
+    state();
+  }
+  const look = () => player.getCurrentState().then((s) => { if (s) changed(s); }, () => {});
+
+  // Sees to it that the next song follows without a gap.
+  function plan() {
+    clearTimeout(due);
+    if (!was.playing || !was.duration || starting || held) return;
+    const left = was.duration - now(), mine = turn;
+    if (leftover) {
+      // Spotify would play an old one first: be there before it.
+      due = setTimeout(() => { if (mine === turn && wanted) over(); }, Math.max(0, left - 250));
+    } else if (next && next !== song && !queued) {
+      due = setTimeout(async () => {
+        if (mine !== turn || !next || queued || !was.playing) return;
+        const id = queued = next;
+        try { await api('POST', `queue?uri=${encodeURIComponent(full(id))}&device_id=${device}`); }
+        catch (x) {
+          if (mine === turn && queued === id) queued = null;
+          post('log', { message: 'next: ' + text(x) });
+        }
+      }, Math.max(0, left - AHEAD));
+    }
+  }
+
+  function jump(ms) {
+    was = { ...was, ms, at: performance.now() };
+    player.seek(Math.round(ms)).then(look, () => {});
+  }
+
+  // Worth another go before giving up on a song.
+  function broke(x) {
+    if (held) { failed(x); return; }
+    if (!song || !wanted) return;
+    if (retries++ < 2) {
+      const mine = turn, ms = announced ? now() : 0, again = !!announced;
+      setTimeout(() => { if (mine === turn && wanted) start(song, ms, again); }, 1500 * retries);
+    } else failed(x);
+  }
+
+  // Listen Along's starts (see timed.js).
+  const timed = Timed(post, {
+    late: { go: 120, jump: 150, skip: 250 },
+    async place() {
+      if (held || starting || !announced) return null;
+      const id = announced, from = performance.now(), s = await player.getCurrentState().catch(() => null), to = performance.now();
+      const t = s && s.track_window && s.track_window.current_track;
+      // Slow to answer, it can't say when that was.
+      if (!t || t.uri !== uri || announced !== id || to - from > 60) return null;
+      return { ms: s.position, at: (from + to) / 2, playing: !s.paused && !s.loading };
+    },
+    async load(id, ms) {
+      drop();
+      const mine = turn, here = () => mine === turn;
+      player.pause();
+      held = true; wanted = true; lost = false;
+      song = id; next = uri = null;
+      const spoilt = new Promise((_, no) => { spoil = no; });
+      const seen = async (ok) => {
+        for (const from = performance.now(); here(); await sleep(60)) {
+          const s = await player.getCurrentState(), t = s && s.track_window && s.track_window.current_track;
+          if (t && ok(s, t)) return { s, t };
+          if (performance.now() - from > PATIENCE) throw new Error('TIMEOUT');
+        }
+        return null;
+      };
+      const ready = (async () => {
+        await player.setVolume(0);
+        const old = await player.getCurrentState().catch(() => null);
+        const before = old && old.track_window && old.track_window.current_track && old.track_window.current_track.uri;
+        await api('PUT', 'play?device_id=' + device, { uris: [full(id)], position_ms: Math.round(ms) });
+        // Played for a moment, unheard: only then is everything there that a start needs.
+        const heard = await seen((s, t) => !s.paused && !s.loading && (is(t, id) || t.uri !== before));
+        if (!heard) return;
+        await sleep(300);
+        if (!here()) return;
+        await player.pause();
+        await player.seek(Math.round(ms));
+        if (!(await seen((s) => s.paused && Math.abs(s.position - ms) < 30))) return;
+        was = { ms, at: performance.now(), playing: false, duration: heard.s.duration };
+        await player.setVolume(volume);
+      })();
+      await Promise.race([ready, spoilt]);
+    },
+    go() {
+      const mine = turn;
+      held = false; spoil = null; starting = wanted = true;
+      late = setTimeout(() => { if (mine === turn) failed('TIMEOUT'); }, PATIENCE);
+      player.resume();
+      for (const ms of [150, 400]) setTimeout(() => { if (mine === turn && starting) look(); }, ms);
+    },
+    jump,
+    skip() {
+      if (queued && queued === next && !leftover) {
+        player.nextTrack();
+        const mine = turn;
+        for (const ms of [150, 400]) setTimeout(() => { if (mine === turn) look(); }, ms);
+      } else over();
+    },
+    halt() { clearTimeout(due); player.pause(); },
+    left: () => Math.max(0, was.duration - now()),
+    tell(p, moving) {
+      was = { ...was, ms: p.ms, at: performance.now(), playing: p.playing };
+      if (announced) post('state', { id: announced, ...p, moving, duration: was.duration });
+    },
+    failed(id, x) { drop(); player.pause(); post('failed', { id, message: text(x) }); },
+  });
+
+  function connect() {
+    let ready = false, renewed = false;
+    player = new Spotify.Player({
+      name: 'Ember', volume,
+      // Asked at the start, and again whenever the last one ran out.
+      getOAuthToken: (cb) => { sign().then(cb); },
+    });
+    player.addListener('ready', (d) => {
+      device = d.device_id;
+      if (!ready) { ready = true; post('ready', { user: true }); }
+      else if (lost && wanted && song) start(song, now(), !!announced);
+    });
+    player.addListener('not_ready', () => { if (announced) changed(null); });
+    player.addListener('player_state_changed', changed);
+    player.addListener('autoplay_failed', () => { post('log', { message: 'autoplay refused' }); player.resume(); });
+    player.addListener('playback_error', (x) => { post('log', { message: 'playback: ' + text(x) }); broke('PLAYBACK ' + text(x)); });
+    player.addListener('initialization_error', (x) => post('broken', { message: 'INITIALIZATION ' + text(x) }));
+    player.addListener('account_error', (x) => post('broken', { message: 'PREMIUM ' + text(x) }));
+    player.addListener('authentication_error', (x) => {
+      if (renewed) { post('broken', { message: 'AUTHENTICATION ' + text(x) }); return; }
+      renewed = true;
+      const old = token;
+      token = null;
+      sign(old).then(() => player.connect());
+    });
+    player.connect();
+    // The clocks drift apart a little.
+    setInterval(() => { if (was.playing) look(); }, 4000);
+  }
+
+  const commands = {
+    init(c) { volume = c.volume; token = c.token; if (sdk) connect(); },
+    token(c) {
+      token = c.token;
+      for (const r of asking.splice(0)) r(token);
+    },
+    ...timed.commands,
+    play(c) { timed.drop(); retries = 0; next = c.ids[1] || null; start(c.ids[0], c.ms || 0); },
+    next(c) { next = c.id || null; if (announced) plan(); },
+    pause() { timed.drop(); if (held) drop(); wanted = false; clearTimeout(due); player.pause(); },
+    resume() {
+      if (!song) return;
+      wanted = true;
+      if (lost) start(song, now(), !!announced);
+      else if (!starting) player.resume();
+    },
+    seek(c) { if (starting) goal = c.ms; else if (announced) jump(c.ms); },
+    stop() { timed.drop(); drop(); song = next = uri = null; player.pause(); },
+    volume(c) { volume = c.v; if (!held) player.setVolume(volume); },
+  };
+  host.addEventListener('message', (m) => {
+    const c = m.data, f = commands[c.op];
+    if (f && (player || c.op === 'init' || c.op === 'token')) f(c);
+  });
+
+  let sdk = false;
+  window.onSpotifyWebPlaybackSDKReady = () => { sdk = true; post('loaded'); };
+  const s = document.createElement('script');
+  s.src = 'https://sdk.scdn.co/spotify-player.js';
+  s.onerror = () => post('broken', { message: 'NETWORK spotify-player.js' });
+  document.head.append(s);
+})();
+</script>
+</html>

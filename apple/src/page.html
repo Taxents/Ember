@@ -1,0 +1,309 @@
+<!doctype html>
+<html>
+<meta charset="utf-8">
+<title>Apple Music</title>
+<style>
+  html { height: 100%; background: #14100d; color: #f1e5d2; font: 15px system-ui; }
+  body { height: 100%; margin: 0; display: grid; place-content: center; justify-items: center; gap: 18px; }
+  button { font: 600 15px system-ui; padding: 11px 24px; border: 0; border-radius: 22px; background: #ffb067; color: #14100d; cursor: pointer; }
+</style>
+<h2>Apple Music</h2>
+<button id="go">Continue with Apple</button>
+<script>
+'use strict';
+// Apple's player, with nothing on top: Ember says what to play and hears what happens. Nothing
+// is polled; time is told when it changes course, and Ember counts on from there.
+(() => {
+  const host = window.chrome.webview;
+  const post = (e, o) => host.postMessage(JSON.stringify({ e, ...o }));
+  const text = (x) => String((x && (x.errorCode || x.name)) || '') + ' ' + String((x && (x.message || x.description)) || x || '');
+
+  let mk = null, volume = 1, eq = null, graph = null, meter = 0;
+  // What MusicKit's queue holds, by Ember's ids; which of them was announced as playing.
+  let queue = [], announced = -1;
+  // Counts plays, so an answer that comes late isn't taken for the song playing now.
+  let turn = 0, retries = 0, retryTimer = 0;
+  // The queue asked for is in place (until then MusicKit still speaks of the one before), and
+  // whether to play it once it is.
+  let open = false, wanted = false, loading = Promise.resolve();
+  // While a song starts, where in it to begin (ms). A jump asked for then waits here: MusicKit
+  // forgets one made before the sound is running.
+  let goal = null;
+  // Listen Along: a song is being got ready, or waits to be let go. Nothing is heard or said of it.
+  let held = false, quiet = false;
+
+  const isLibrary = (id) => /^[il]\./.test(id);
+  const songs = (ids) => ids.some(isLibrary)
+    ? { items: ids.map((id) => ({ id, type: isLibrary(id) ? 'library-songs' : 'songs',
+        attributes: { playParams: { id, kind: 'song', isLibrary: isLibrary(id) } } })) }
+    : { songs: ids };
+  const at = () => Math.max(0, mk.nowPlayingItemIndex ?? 0);
+  const element = () => document.querySelector('audio');
+
+  // Seconds into the song. MusicKit rounds to whole ones; the element behind it doesn't.
+  const time = () => {
+    const t = mk.currentPlaybackTime || 0, el = element();
+    return el && Number.isFinite(el.currentTime) && Math.abs(el.currentTime - t) <= 0.75 ? el.currentTime : t;
+  };
+
+  const state = () => {
+    if (announced < 0) return;
+    if (timed.on() && mk.isPlaying) { timed.tell(); return; }
+    post('state', { id: queue[announced], ms: goal ?? time() * 1000, playing: mk.isPlaying, duration: (mk.currentPlaybackDuration || 0) * 1000 });
+  };
+
+  const changed = () => {
+    if (!open || held) return;
+    const S = MusicKit.PlaybackStates, s = mk.playbackState;
+    if (s === S.playing) {
+      const i = at();
+      if (i !== announced && queue[i]) {
+        announced = i;
+        retries = 0;
+        sound();
+        const it = mk.nowPlayingItem;
+        post('started', { id: queue[i], duration: (it && it.playbackDuration) || (mk.currentPlaybackDuration || 0) * 1000 });
+      }
+    }
+    if (s === S.completed) { announced = -1; post('finished'); return; }
+    state();
+  };
+
+  const failed = (id, x) => post('failed', { id, message: text(x) });
+
+  // `again`: the song already playing, picked up where it broke off (nothing new to announce).
+  async function start(ids, ms, again) {
+    const mine = ++turn;
+    free();
+    clearTimeout(retryTimer);
+    queue = ids; announced = again ? 0 : -1;
+    open = false; wanted = true; goal = ms;
+    try {
+      loading = mk.setQueue({ ...songs(ids), startPlaying: false, startTime: ms / 1000 });
+      await loading;
+      if (mine !== turn) return;
+      open = true;
+      if (!wanted) return;
+      await mk.play();
+      for (let n = 0; n < 4 && mine === turn && Math.abs(time() * 1000 - goal) > 1500; n++) {
+        await mk.seekToTime(goal / 1000);
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    } catch (x) {
+      if (mine === turn) broke(ids[0], x);
+    } finally {
+      if (mine === turn) { goal = null; if (open) state(); }
+    }
+  }
+
+  // Another device on the account took over, or Apple hiccuped: worth another go before giving up.
+  function broke(id, x) {
+    const why = text(x);
+    // Whoever is getting it ready hears of it there.
+    if (held) { if (spoil) spoil(x); return; }
+    if (/DEVICE_LIMIT|more than one device|MEDIA_SESSION|WIDEVINE/i.test(why) && retries < 3) {
+      const again = announced >= 0, ms = again ? time() * 1000 : 0, ids = queue.slice(Math.max(0, announced));
+      retryTimer = setTimeout(() => start(ids, ms, again), 1500 * 2 ** retries++);
+      return;
+    }
+    turn++;
+    failed(id, x);
+  }
+
+  // Listen Along's starts (see timed.js).
+  let spoil = null;
+  function free() { held = false; spoil = null; if (quiet) { quiet = false; sound(); } }
+  const nap = (ms) => new Promise((r) => setTimeout(r, ms));
+  // What the equalizer adds between the player and the speakers (ms).
+  const lag = () => (graph ? ((graph.ctx.outputLatency || 0) + (graph.ctx.baseLatency || 0)) * 1000 : 0);
+  const timed = Timed(post, {
+    late: { go: 60, jump: 80, skip: 300 },
+    place() {
+      const el = element();
+      if (!mk || !el || held || announced < 0) return null;
+      // Away from what MusicKit says, it isn't this song's.
+      if (Math.abs(el.currentTime - (mk.currentPlaybackTime || 0)) > 1.5) return null;
+      return { ms: el.currentTime * 1000 - lag(), at: performance.now(), playing: mk.isPlaying && !el.paused && !el.seeking && el.readyState > 2 };
+    },
+    async load(id, ms) {
+      const mine = ++turn, here = () => mine === turn;
+      clearTimeout(retryTimer);
+      held = quiet = true; sound();
+      queue = [id]; announced = -1; goal = null; retries = 0;
+      open = false; wanted = true;
+      const spoilt = new Promise((_, no) => { spoil = no; });
+      const ready = (async () => {
+        loading = mk.setQueue({ ...songs([id]), startPlaying: false, startTime: ms / 1000 });
+        await loading;
+        if (!here()) return;
+        open = true;
+        // Played for a moment, unheard: only then is everything there that a start needs.
+        await mk.play();
+        let el, from = null;
+        for (let n = 0; here(); n++) {
+          el = element();
+          if (el && !el.paused && el.readyState > 2) {
+            if (from === null) from = el.currentTime;
+            else if (el.currentTime !== from) break;
+          }
+          if (n > 300) throw new Error('TIMEOUT');
+          await nap(50);
+        }
+        if (!here()) return;
+        await mk.pause();
+        for (let n = 0; here() && (n === 0 || Math.abs(el.currentTime - ms / 1000) > 0.02 || el.seeking || el.readyState < 3); n++) {
+          if (n > 100) throw new Error('TIMEOUT');
+          if (n % 20 === 0) el.currentTime = ms / 1000;
+          await nap(50);
+        }
+        if (here()) { quiet = false; sound(); }
+      })();
+      await Promise.race([ready, spoilt]);
+    },
+    go() {
+      held = false; spoil = null; wanted = true;
+      mk.play().catch((x) => broke(queue[0], x));
+    },
+    jump(ms) {
+      const el = element();
+      if (el) el.currentTime = ms / 1000; else mk.seekToTime(ms / 1000).catch(() => {});
+    },
+    rate(r) { const el = element(); if (el) { el.preservesPitch = r === 1; el.playbackRate = r; } },
+    async skip() {
+      try {
+        await mk.skipToNextItem();
+        if (wanted && !mk.isPlaying) await mk.play();
+      } catch (x) { broke(queue[at()], x); }
+    },
+    halt() { mk.pause(); },
+    left: () => Math.max(0, (mk.currentPlaybackDuration || 0) * 1000 - time() * 1000),
+    tell(p, moving) {
+      if (announced >= 0) post('state', { id: queue[announced], ...p, moving, duration: (mk.currentPlaybackDuration || 0) * 1000 });
+    },
+    failed(id, x) { turn++; free(); failed(id, x); },
+  });
+
+  // Equalizer, volume and meter, the same curve as Ember's own. Built when first wanted: until
+  // then nothing stands between Apple's player and the speakers.
+  const HZ = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+  function build() {
+    const el = element();
+    if (!el || (graph && graph.el === el)) return graph;
+    try {
+      const ctx = graph ? graph.ctx : new AudioContext({ latencyHint: 'playback' });
+      const pre = ctx.createGain(), out = ctx.createGain(), scope = ctx.createAnalyser();
+      const bands = HZ.map((f, i) => {
+        const b = ctx.createBiquadFilter();
+        b.type = i === 0 ? 'lowshelf' : i === HZ.length - 1 ? 'highshelf' : 'peaking';
+        b.frequency.value = f; b.Q.value = 1.41;
+        return b;
+      });
+      scope.fftSize = 2048; scope.smoothingTimeConstant = 0;
+      let n = ctx.createMediaElementSource(el);
+      for (const x of [pre, ...bands, out]) { n.connect(x); n = x; }
+      bands[bands.length - 1].connect(scope);
+      out.connect(ctx.destination);
+      graph = { el, ctx, pre, bands, out, scope, bins: new Float32Array(scope.frequencyBinCount) };
+      ctx.resume();
+    } catch (x) { post('log', { message: 'sound: ' + text(x) }); }
+    return graph;
+  }
+  function sound() {
+    if (!mk) return;
+    const g = eq || meter || graph ? build() : null;
+    const v = quiet ? 0 : volume;
+    if (!g) { mk.volume = v; return; }
+    mk.volume = 1;
+    const t = g.ctx.currentTime;
+    // A short glide: a moved slider mustn't click.
+    g.out.gain.setTargetAtTime(v, t, 0.012);
+    g.pre.gain.setTargetAtTime(eq ? 10 ** (eq.preamp / 20) : 1, t, 0.012);
+    g.bands.forEach((b, i) => b.gain.setTargetAtTime(eq ? eq.gains[i] : 0, t, 0.012));
+  }
+  // Loudness (RMS) in four bands, split where Ember's own meter does.
+  const SPLIT = [150, 600, 2500, 1e9];
+  function levels() {
+    if (!graph || !mk || !mk.isPlaying) return;
+    graph.scope.getFloatFrequencyData(graph.bins);
+    const hz = graph.ctx.sampleRate / graph.scope.fftSize, sum = [0, 0, 0, 0];
+    for (let i = 1, b = 0; i < graph.bins.length; i++) {
+      while (i * hz > SPLIT[b]) b++;
+      sum[b] += 10 ** (graph.bins[i] / 10);
+    }
+    // Two halves of the spectrum, less what the analyser's window takes.
+    post('levels', { v: sum.map((s) => Math.sqrt((2 * s) / 0.3046)) });
+  }
+
+  const user = () => (mk && mk.isAuthorized ? mk.musicUserToken : null);
+  async function authorize() {
+    try {
+      if (!mk.isAuthorized) await mk.authorize();
+      post('signed', { user: user() });
+    } catch (x) { post('signed', { user: null, message: text(x) }); }
+  }
+  document.getElementById('go').onclick = authorize;
+
+  const commands = {
+    async init(c) {
+      volume = c.volume; eq = c.eq;
+      try {
+        // As MusicKit keeps it: signed in without asking again.
+        if (c.user) localStorage.setItem('music.ampwebplay.media-user-token', c.user);
+        mk = await MusicKit.configure({ developerToken: c.token, app: { name: 'Ember', build: '1' }, bitrate: MusicKit.PlaybackBitrate.HIGH });
+        const E = MusicKit.Events;
+        mk.addEventListener(E.playbackStateDidChange, changed);
+        mk.addEventListener(E.nowPlayingItemDidChange, changed);
+        mk.addEventListener(E.mediaPlaybackError, (x) => broke(queue[Math.max(0, announced)], x));
+        let last = 0;
+        mk.addEventListener(E.playbackTimeDidChange, () => {
+          const now = performance.now();
+          if (now - last > 4000) { last = now; state(); }
+        });
+        sound();
+        post('ready', { user: user() });
+      } catch (x) { post('broken', { message: text(x) }); }
+    },
+    ...timed.commands,
+    play: (c) => { timed.drop(); retries = 0; start(c.ids, c.ms || 0); },
+    async next(c) {
+      const mine = turn;
+      try {
+        await loading;
+        if (mine !== turn) return;
+        const i = at();
+        for (let n = mk.queue.length - 1; n > i; n--) mk.queue.remove(n);
+        queue.length = Math.min(queue.length, i + 1);
+        if (!c.id) return;
+        queue.push(c.id);
+        await mk.playLater(songs([c.id]));
+      } catch (x) { post('log', { message: 'next: ' + text(x) }); }
+    },
+    pause() { timed.drop(); wanted = false; mk.pause(); },
+    resume() { wanted = true; mk.play().catch((x) => broke(queue[Math.max(0, announced)], x)); },
+    seek(c) {
+      if (goal !== null) goal = c.ms;
+      else mk.seekToTime(c.ms / 1000).then(state, () => {});
+    },
+    stop() { timed.drop(); turn++; free(); goal = null; clearTimeout(retryTimer); queue = []; announced = -1; open = wanted = false; mk.stop().catch(() => {}); },
+    volume(c) { volume = c.v; sound(); },
+    eq(c) { eq = c.eq; sound(); },
+    meter(c) {
+      clearInterval(meter);
+      meter = c.on ? setInterval(levels, 33) : 0;
+      if (c.on) sound();
+    },
+    authorize,
+    unauthorize: () => mk.unauthorize().catch(() => {}),
+  };
+  host.addEventListener('message', (m) => {
+    const c = m.data, f = commands[c.op];
+    if (f && (mk || c.op === 'init')) f(c);
+  });
+  document.addEventListener('musickitloaded', () => post('loaded'));
+  const s = document.createElement('script');
+  s.src = 'https://js-cdn.music.apple.com/musickit/v3/musickit.js';
+  s.onerror = () => post('broken', { message: 'NETWORK musickit.js' });
+  document.head.append(s);
+})();
+</script>
+</html>

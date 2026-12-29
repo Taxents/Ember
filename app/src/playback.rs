@@ -114,7 +114,7 @@ impl App {
             })
             .flatten()
             .flatten()
-            .filter(|m| m.browse_id.starts_with("VL"));
+            .filter(|m| pages::route_for(m, "").kind == PageKind::Playlist);
         let Some(more) = full else {
             return self.play_list(tracks, Some(start), None);
         };
@@ -600,7 +600,7 @@ impl App {
     }
 
     pub(crate) fn play_pause(&mut self) {
-        if self.ask_host(listen::Req::Toggle) {
+        if !self.client.signed_in() || self.ask_host(listen::Req::Toggle) {
             return;
         }
         self.cancel_skip();
@@ -624,6 +624,17 @@ impl App {
 
     pub(crate) fn seek(&mut self, ms: u64) {
         if !self.ask_host(listen::Req::Seek(ms)) {
+            if self.resume_at.is_some() && self.player.engine.position().is_none() {
+                // The song from last time, not started yet: it will start from there.
+                self.resume_at = Some(ms);
+                let ui = self.ui();
+                let g = ui.global::<Ui>();
+                let mut np = g.get_np();
+                np.position_ms = ms.min(i32::MAX as u64) as i32;
+                g.set_np(np);
+                self.save_later();
+                return;
+            }
             self.player.engine.seek(ms);
         }
         self.tick();
@@ -649,6 +660,12 @@ impl App {
     }
 
     pub(crate) fn on_engine(&mut self, e: Event) {
+        // Late word of a song before, from the player that has nothing to do any more.
+        if let Event::Started { id, .. } | Event::Failed { id, .. } = &e
+            && !self.player.engine.current(id)
+        {
+            return;
+        }
         // A failure is shown only for the song meant to be heard, not a preload.
         let failed_now =
             matches!(&e, Event::Failed { id, .. } if self.player.current() == Some(id.as_str()));
@@ -716,6 +733,8 @@ impl App {
                         .get(id)
                         .map_or("this song".to_string(), |t| t.title.clone());
                     let msg = match error {
+                        // About the account, not the song: says what to do about it.
+                        music_core::Error::Refused(why) => why.clone(),
                         music_core::Error::Unavailable(_) => {
                             format!("'{title}' isn't available to play")
                         }
@@ -751,7 +770,7 @@ impl App {
         else {
             g.set_np(NowPlaying::default());
             self.discord_tick(&NowPlaying::default());
-            self.accent_song();
+            self.light_song();
             return;
         };
         let px = self.px(BAR_ART);
@@ -776,9 +795,8 @@ impl App {
         g.set_np(np);
         self.reported_playing = None;
         self.stage_song();
-        self.accent_song();
         if let Some(m) = &self.media {
-            let art_url = images::url_for(&t.thumbs, 300);
+            let art_url = images::url_for(&t.thumbs, 300).map(|u| images::address(&u).to_string());
             let album = t.album.as_ref().map(|a| a.name.as_str()).unwrap_or("");
             m.track(&t.title, &t.artist_line(), album, art_url.as_deref());
         }
@@ -928,7 +946,9 @@ impl App {
         {
             return false;
         }
-        let Some(p) = self.player.engine.position() else {
+        // A song from last time has a place before it's loaded.
+        let at = self.player.engine.position().map(|p| p.ms);
+        let Some(ms) = at.or(self.resume_at) else {
             return false;
         };
         let ui = self.ui();
@@ -941,11 +961,11 @@ impl App {
         let visible = lyrics_on_screen(&g, &page, &f.id);
         let theme = ui.global::<Theme>();
         let (sung, todo) = (theme.get_amber(), theme.get_ivory().with_alpha(0.5));
-        if let Some(line) = f.at(p.ms, visible, sung, todo) {
+        if let Some(line) = f.at(ms, visible, sung, todo) {
             g.set_lyric_line(line);
         }
         if g.get_stage_open() && !drawing {
-            g.set_stage_ms((p.ms + lyric_view::LEAD_MS).min(i32::MAX as u64) as i32);
+            g.set_stage_ms((ms + lyric_view::LEAD_MS).min(i32::MAX as u64) as i32);
         }
         let (row, through) = f.pause.map_or((-1, 0.0), |(r, k)| (r as i32, k));
         let drew = f.drew;

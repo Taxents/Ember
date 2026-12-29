@@ -19,8 +19,14 @@ pub fn best_thumb(thumbs: &[Thumb], px: u32) -> Option<&Thumb> {
         .or_else(|| thumbs.iter().max_by_key(|t| t.width))
 }
 
-/// Rewrites a googleusercontent URL's `=wN-hN…` suffix to request `w`×`h`.
+/// Rewrites a googleusercontent URL's `=wN-hN…` suffix, or fills in Apple's `{w}x{h}`, to
+/// request `w`×`h`.
 pub fn sized(url: &str, w: u32, h: u32) -> String {
+    if url.contains("{w}") {
+        return url
+            .replace("{w}", &w.to_string())
+            .replace("{h}", &h.to_string());
+    }
     match url.rfind('=') {
         Some(i) if url.contains("googleusercontent.com") => {
             format!("{}=w{w}-h{h}-l90-rj", &url[..i])

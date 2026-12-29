@@ -54,7 +54,11 @@ impl Pool {
                                 jobs = q.ready.wait(jobs).unwrap();
                             }
                         };
-                        job();
+                        // A panic ends that job, not the thread: the account's changes have only
+                        // this one to land them.
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                            log::error!("{name}: a job panicked");
+                        }
                         *q.pending.lock().unwrap() -= 1;
                         q.ended.notify_all();
                     }
@@ -179,4 +183,20 @@ pub fn run_urgent<T: Send + 'static>(
         let r = job();
         let _ = slint::invoke_from_event_loop(move || done(r));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn a_job_that_panics_doesnt_stop_the_ones_after_it() {
+        let pool = Pool::start("test", 1, true);
+        let (tx, rx) = mpsc::channel();
+        pool.push(Box::new(|| panic!("on purpose")), false);
+        pool.push(Box::new(move || tx.send(7).unwrap()), false);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(7));
+    }
 }

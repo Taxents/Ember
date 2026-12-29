@@ -22,8 +22,7 @@ use std::time::Instant;
 const YTM_PLAYER_URL: &str = "https://music.youtube.com/youtubei/v1/player?prettyPrint=false";
 const VISITOR_URL: &str = "https://music.youtube.com/youtubei/v1/visitor_id?prettyPrint=false";
 const IFRAME_API_URL: &str = "https://www.youtube.com/iframe_api";
-const WAA_CREATE_URL: &str =
-    "https://jnn-pa.googleapis.com/$rpc/google.internal.waa.v1.Waa/Create";
+const WAA_CREATE_URL: &str = "https://jnn-pa.googleapis.com/$rpc/google.internal.waa.v1.Waa/Create";
 const WAA_GENERATE_IT_URL: &str =
     "https://jnn-pa.googleapis.com/$rpc/google.internal.waa.v1.Waa/GenerateIT";
 const WAA_REQUEST_KEY: &str = "O43z0dpjhgX20SCx4KAo";
@@ -60,12 +59,8 @@ const VIDEO_MAX_H: u64 = 720;
 pub trait JsSolver: Send + Sync {
     /// Execute the BotGuard VM on `(interpreter_js, program, global_name)` and return the
     /// attestation snapshot string to send to `Waa/GenerateIT`.
-    fn bg_snapshot(
-        &self,
-        interpreter_js: &str,
-        program: &str,
-        global_name: &str,
-    ) -> Result<String>;
+    fn bg_snapshot(&self, interpreter_js: &str, program: &str, global_name: &str)
+    -> Result<String>;
 
     /// Mint a WebPO token (`poToken`) for `content_binding` using the base64 `integrity_token`.
     fn bg_mint(&self, integrity_token: &str, content_binding: &str) -> Result<String>;
@@ -468,9 +463,11 @@ impl Resolver {
         {
             text
         } else {
-            let url = format!("https://www.youtube.com/s/player/{id}/player_ias.vflset/en_US/base.js");
+            let url =
+                format!("https://www.youtube.com/s/player/{id}/player_ias.vflset/en_US/base.js");
             let text = http_get_text(&url)?;
             let _ = write_atomic(&disk_path, text.as_bytes());
+            remove_other_players(&disk_path);
             text
         };
         let sts = extract_sts(&base_js)
@@ -555,12 +552,7 @@ impl Resolver {
         Ok(integrity_token)
     }
 
-    fn ensure_po_token(
-        &self,
-        solver: &dyn JsSolver,
-        binding: &str,
-        force: bool,
-    ) -> Result<String> {
+    fn ensure_po_token(&self, solver: &dyn JsSolver, binding: &str, force: bool) -> Result<String> {
         {
             let guard = self.pot_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((b, pot, exp)) = &*guard
@@ -653,10 +645,11 @@ impl Resolver {
         for rv in &raw_videos {
             all.push(rv.fmt.clone());
         }
+        // The solver may have started over since the script was loaded into it: load it again.
         let urls = decipher_formats(&all, &script.id, po_token, solver).map_err(|err| Refused {
             err,
             retry_visitor: false,
-            retry_player: false,
+            retry_player: true,
             age_restricted: false,
         })?;
         let mut urls_iter = urls.into_iter();
@@ -834,6 +827,17 @@ fn decipher_formats(
     Ok(out)
 }
 
+/// YouTube changes its player every few days, 3 MB each: only the current one is kept.
+fn remove_other_players(keep: &std::path::Path) {
+    let Some(dir) = keep.parent() else { return };
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with("player-") && name.ends_with(".js") && e.path() != keep {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 fn http_get_text(url: &str) -> Result<String> {
     let mut r = net::agent()
         .get(url)
@@ -848,7 +852,10 @@ fn http_get_text(url: &str) -> Result<String> {
         .read_to_vec()
         .map_err(|e| Error::Net(e.to_string()))?;
     if !(200..300).contains(&status) {
-        return Err(Error::Net(format!("HTTP {status} from {}", net::short(url))));
+        return Err(Error::Net(format!(
+            "HTTP {status} from {}",
+            net::short(url)
+        )));
     }
     String::from_utf8(bytes).map_err(|e| Error::Net(e.to_string()))
 }
@@ -871,7 +878,10 @@ fn waa_post(url: &str, body: &Value) -> Result<Value> {
         .read_to_vec()
         .map_err(|e| Error::Net(e.to_string()))?;
     if !(200..300).contains(&status) {
-        return Err(Error::Net(format!("HTTP {status} from {}", net::short(url))));
+        return Err(Error::Net(format!(
+            "HTTP {status} from {}",
+            net::short(url)
+        )));
     }
     serde_json::from_slice(&bytes).map_err(|e| Error::Net(format!("bad WAA JSON: {e}")))
 }
@@ -1283,17 +1293,15 @@ mod tests {
 
     #[test]
     fn parses_signature_cipher_and_query_params() {
-        let c = "s=abc%3D123&sp=sig&url=https%3A%2F%2Fexample.com%2Fvp%3Ffoo%3D1%26n%3Dold_n%26bar%3D2";
+        let c =
+            "s=abc%3D123&sp=sig&url=https%3A%2F%2Fexample.com%2Fvp%3Ffoo%3D1%26n%3Dold_n%26bar%3D2";
         let (url, sp, s) = parse_signature_cipher(c).unwrap();
         assert_eq!(url, "https://example.com/vp?foo=1&n=old_n&bar=2");
         assert_eq!(sp, "sig");
         assert_eq!(s, "abc=123");
         assert_eq!(extract_query_param(&url, "n").as_deref(), Some("old_n"));
         let replaced = replace_query_param(&url, "n", "new+n/1");
-        assert_eq!(
-            replaced,
-            "https://example.com/vp?foo=1&n=new%2Bn%2F1&bar=2"
-        );
+        assert_eq!(replaced, "https://example.com/vp?foo=1&n=new%2Bn%2F1&bar=2");
         let with_sig = append_query_param(&replaced, "sig", "A=B");
         assert!(with_sig.ends_with("&sig=A%3DB"));
     }

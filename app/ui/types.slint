@@ -87,6 +87,8 @@ export struct StageWord {
 // A line of the stage's lyrics: its words, when it's sung (`start` -1 when not synced), and what
 // goes with it. `group` is the main line a background line belongs to.
 export struct StageLine {
+    // All of it, for screen readers.
+    text: string,
     words: [StageWord],
     start: int,
     end: int,
@@ -97,11 +99,18 @@ export struct StageLine {
     roman: string,
 }
 
-// How the stage looks for the song playing: its atmosphere (two slots, so a new one fades in
+// How the room (the window's and the stage's) looks for the song playing: its atmosphere (two slots, so a new one fades in
 // over the old), its light colours, and which way the room is lit (`layout` 0..3).
 export struct StageLook {
     back-a: image,
     back-b: image,
+    // The same colours lit up: the bass's part of the room, the voice's and the treble's.
+    bass-a: image,
+    bass-b: image,
+    voice-a: image,
+    voice-b: image,
+    air-a: image,
+    air-b: image,
     slot: int,
     key: color,
     fill: color,
@@ -111,13 +120,22 @@ export struct StageLook {
 }
 
 // The music as light, ~30 times a second while playing (0..1 each): `bloom` slow and deep (the
-// bass), `body` the midrange, `air` the treble, `pulse` a beat landing, `energy` how lively the
-// song has been lately, and `phase` the slow drift of the lights (seconds of motion).
+// bass), `body` the midrange, `air` the treble, `pulse` a beat landing; `low`, `voice` and `high` how
+// much the bass, voices and treble light the stage, `level` how loud it is right now, `beat` the
+// rhythm, whatever carries it,
+// `loud` how far above the song's usual loudness this section is, `energy` how lively the song
+// has been lately, and `phase` the slow drift of the lights (seconds of motion).
 export struct StageLight {
     bloom: float,
     body: float,
+    low: float,
+    voice: float,
+    high: float,
+    level: float,
+    beat: float,
     air: float,
     pulse: float,
+    loud: float,
     energy: float,
     phase: float,
 }
@@ -150,6 +168,19 @@ export struct SidebarPlaylist {
     id: string,
     title: string,
     cover: image,
+}
+
+// A song being imported: what was found for it. `state`: 0 being looked up, 1 found, 2 worth a
+// look (`asked` is what the list said), 3 not found.
+export struct ImportRow {
+    title: string,
+    artist: string,
+    asked: string,
+    art: image,
+    state: int,
+    on: bool,
+    others: int, // more matches to choose from
+    time: int,
 }
 
 export struct TrackRow {
@@ -247,6 +278,14 @@ export struct PageState {
     playable: bool,
 }
 
+// A row under the search field: a search, or a song, artist or album by `subtitle`.
+export struct Suggestion {
+    icon: string,
+    title: string,
+    subtitle: string,
+    removable: bool,
+}
+
 // Everything the Rust side reads and drives.
 export global Ui {
     // Navigation
@@ -257,6 +296,15 @@ export global Ui {
     callback back();
     callback forward();
     callback search(string);
+    // The search field, and what's suggested under it while it has the keyboard (`suggest-at`:
+    // the row picked with the arrow keys, -1 for none).
+    in-out property <string> search-text;
+    in-out property <bool> suggest-open;
+    in-out property <int> suggest-at: -1;
+    in property <[Suggestion]> suggestions;
+    callback search-typed(string);
+    callback suggestion-picked(int);
+    callback suggestion-removed(int);
 
     // The toast above the player bar: its message ("" when none), its action's label ("" for
     // none), and a count that changes with each new one.
@@ -273,7 +321,16 @@ export global Ui {
 
     // Account
     in property <bool> signed-in;
-    in property <bool> signing-in;
+    // The service being signed in to (0 YouTube Music, 1 Spotify, 2 Apple Music); -1: none.
+    in property <int> signing-in: -1;
+    in property <string> sign-in-error;
+    // Spotify's Client ID is being asked for.
+    in-out property <bool> spotify-id-wanted;
+    // The service in use, and what it lets the app do.
+    in property <int> service;
+    in property <string> service-name;
+    in property <bool> can-explore: true;
+    in property <bool> can-equalize: true;
     in property <string> account-name;
     // A newer version is installed and runs from the next start; this restarts into it.
     in property <string> update-ready;
@@ -318,7 +375,11 @@ export global Ui {
     callback clear-history();
     in property <image> account-photo;
     in property <[SidebarPlaylist]> playlists;
-    callback sign-in();
+    // Which service, and Spotify's Client ID when one was typed.
+    callback sign-in(int, string);
+    callback sign-in-cancel();
+    callback copy-redirect();
+    callback open-spotify-dashboard();
     callback sign-out();
 
     // The right-click menu: Rust fills it for what was clicked, the window draws it.
@@ -365,6 +426,8 @@ export global Ui {
     // Where a page opened by Back/Forward was left: read when the page is new, and again
     // when `scroll-serial` moves (its rows came after it opened).
     in property <float> page-scroll;
+    // How far the page on screen is scrolled, for the header that slides in over it.
+    in-out property <length> page-top;
     in property <int> scroll-serial;
     callback page-metrics(length, length, length, length); // banner height, grid card width, view height, view width
     callback page-scrolled(length); // how far down the view starts
@@ -483,6 +546,32 @@ export global Ui {
 
     in-out property <bool> sidebar-collapsed;
     callback sidebar-changed();
+
+    // Importing a playlist from another service. Closing the window leaves it going.
+    in-out property <bool> import-open;
+    // 0 asking what to import, 1 reading it, 2 its songs, 3 making the playlist
+    in property <int> import-stage;
+    in-out property <string> import-text;
+    in property <string> import-error;
+    in-out property <string> import-title;
+    in property <[ImportRow]> import-rows;
+    in property <int> import-total;
+    in property <int> import-done;
+    in property <int> import-picked;
+    in property <int> import-check;
+    in property <bool> import-paused;
+    in property <bool> import-cut; // only its first songs could be read
+    in-out property <bool> import-only-check;
+    callback import-show();
+    callback import-read(string);
+    callback import-file();
+    callback import-again();
+    callback import-continue();
+    callback import-toggle(int);
+    callback import-other(int);
+    callback import-row-shown(int);
+    callback import-filter(bool);
+    callback import-create(string);
 
     // Listen Along: friends join a host's session and hear the same music in sync.
     in-out property <bool> together-open; // the popover

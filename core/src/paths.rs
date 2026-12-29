@@ -27,6 +27,11 @@ pub fn cache_dir() -> PathBuf {
 /// renamed aside first, never deleted. A marker in the moved folder keeps this to once, so a
 /// `MusicApp` an old copy makes later is left alone.
 fn home(base: PathBuf) -> PathBuf {
+    // A rehearsal (see the app's `rehearsal.rs`) keeps to a folder of its own.
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("EMBER_HOME") {
+        return PathBuf::from(dir);
+    }
     const MOVED: &str = "moved-from-MusicApp";
     let new = base.join(APP_DIR);
     let old = base.join(OLD_DIR);

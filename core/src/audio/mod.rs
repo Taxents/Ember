@@ -3,8 +3,10 @@
 pub mod clock;
 pub mod engine;
 pub mod eq;
+pub mod follow;
 pub mod output;
 pub mod resample;
+pub mod slip;
 pub mod source;
 pub mod stream;
 #[cfg(test)]

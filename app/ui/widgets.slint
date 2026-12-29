@@ -15,7 +15,15 @@ export global Theme {
     out property <color> sidebar: #120D0BE6;
     out property <color> bar: #0F0A08;
     out property <color> panel: #120D0B;
-    out property <color> hover: #34252080;
+    out property <color> hover: #FFC79414;
+    // Black frosted glass over the lit room (the sidebar, the side panel and the player), and what
+    // floats over everything (menus, popovers, toasts).
+    out property <color> glass: #0A0A0B9E;
+    out property <color> float: #1E1512F8;
+    // A hairline on glass, and the quiet fills of controls and groups.
+    out property <color> line: #F1E5D214;
+    out property <color> fill: #FFC79417;
+    out property <color> fill-hover: #FFC7942B;
     out property <color> dim: #B7A69A80;
 }
 
@@ -35,6 +43,9 @@ export component Icon inherits Path {
         : name == "home" ? "M 4 11 L 12 4 L 20 11 M 6 9.5 L 6 20 L 18 20 L 18 9.5 M 10 20 L 10 14 L 14 14 L 14 20"
         : name == "explore" ? "M 12 3 A 9 9 0 1 0 12 21 A 9 9 0 1 0 12 3 Z M 15.5 8.5 L 13.5 13.5 L 8.5 15.5 L 10.5 10.5 Z"
         : name == "radio" ? "M 4 9 L 20 9 L 20 20 L 4 20 Z M 7 9 L 16 4 M 7 14.5 A 2 2 0 1 0 11 14.5 A 2 2 0 1 0 7 14.5 Z M 14 13 L 17 13 M 14 16 L 17 16"
+        : name == "youtube" ? "M 12 2.5 A 9.5 9.5 0 1 0 12 21.5 A 9.5 9.5 0 1 0 12 2.5 Z M 10 8.2 L 16 12 L 10 15.8 Z"
+        : name == "spotify" ? "M 12 2.5 A 9.5 9.5 0 1 0 12 21.5 A 9.5 9.5 0 1 0 12 2.5 Z M 6.8 9.2 Q 12.5 7.4 17.6 10.1 M 7.3 12.4 Q 12.2 10.9 16.6 13.2 M 7.8 15.4 Q 11.9 14.2 15.6 16.1"
+        : name == "notes" ? "M 4.5 17.5 A 2.5 2.5 0 1 0 9.5 17.5 A 2.5 2.5 0 1 0 4.5 17.5 Z M 14.5 15.5 A 2.5 2.5 0 1 0 19.5 15.5 A 2.5 2.5 0 1 0 14.5 15.5 Z M 9.5 17.5 L 9.5 6 L 19.5 4 L 19.5 15.5 M 9.5 9.2 L 19.5 7.2"
         : name == "history" ? "M 12 3 A 9 9 0 1 0 12 21 A 9 9 0 1 0 12 3 Z M 12 7 L 12 12 L 15.5 14"
         : name == "artist" ? "M 12 3 A 3 3 0 0 0 9 6 L 9 11 A 3 3 0 0 0 15 11 L 15 6 A 3 3 0 0 0 12 3 Z M 6 11 A 6 6 0 0 0 18 11 M 12 17 L 12 21 M 9 21 L 15 21"
         : name == "album" ? "M 4 4 L 20 4 L 20 20 L 4 20 Z M 9 12 A 3 3 0 1 0 15 12 A 3 3 0 1 0 9 12 Z"
@@ -71,6 +82,7 @@ export component Icon inherits Path {
         : name == "handle" ? "M 6 9 L 18 9 M 6 15 L 18 15"
         : name == "expand" ? "M 4 9 L 4 4 L 9 4 M 15 4 L 20 4 L 20 9 M 20 15 L 20 20 L 15 20 M 9 20 L 4 20 L 4 15"
         : name == "collapse" ? "M 9 4 L 9 9 L 4 9 M 15 4 L 15 9 L 20 9 M 20 15 L 15 15 L 15 20 M 9 20 L 9 15 L 4 15"
+        : name == "more" ? "M 5 12 A 1.3 1.3 0 1 0 5 11.99 Z M 12 12 A 1.3 1.3 0 1 0 12 11.99 Z M 19 12 A 1.3 1.3 0 1 0 19 11.99 Z"
         : name == "display" ? "M 3 5 L 21 5 L 21 16 L 3 16 Z M 8 20 L 16 20 M 12 16 L 12 20"
         : "";
 }
@@ -96,7 +108,7 @@ export component IconButton inherits Rectangle {
     width: size;
     height: size;
     border-radius: size / 2;
-    background: ta.pressed ? Theme.smoke : ta.has-hover && enabled ? Theme.hover : transparent;
+    background: ta.pressed ? Theme.fill-hover : ta.has-hover && enabled ? Theme.fill : transparent;
     opacity: enabled ? 1 : 0.4;
     accessible-role: button;
     accessible-label: root.tooltip != "" ? root.tooltip : root.icon;
@@ -162,9 +174,11 @@ export component IconButton inherits Rectangle {
         height: 24px;
         width: tip-text.preferred-width + 16px;
         border-radius: 6px;
-        background: #2A1E1AF2;
+        background: Theme.float;
         border-width: 1px;
-        border-color: #F1E5D21A;
+        border-color: Theme.line;
+        drop-shadow-blur: 10px;
+        drop-shadow-color: #00000080;
         tip-text := Text {
             text: root.tooltip;
             color: Theme.ivory;
@@ -200,6 +214,10 @@ export component ValueBar inherits Rectangle {
     in property <bool> knob: true;
     out property <bool> dragging: ta.pressed;
     out property <float> drag-value: max(0, min(1, ta.mouse-x / self.width));
+    // The mouse is on it, at `drag-value`: for a label over the pointer.
+    out property <bool> pointed: ta.has-hover || ta.pressed;
+    // The mouse wheel moves it by `step` (volume).
+    in property <bool> wheel;
     callback changed(float);
     callback released(float);
     height: 16px;
@@ -210,7 +228,7 @@ export component ValueBar inherits Rectangle {
         y: (parent.height - t) / 2;
         height: t;
         border-radius: t / 2;
-        background: Theme.smoke;
+        background: #FFD9B829;
         animate height { duration: 120ms; }
     }
 
@@ -230,7 +248,7 @@ export component ValueBar inherits Rectangle {
         border-radius: 6px;
         background: Theme.ivory;
         drop-shadow-blur: 6px;
-        drop-shadow-color: #E9A15F80;
+        drop-shadow-color: Theme.amber.with-alpha(0.5);
     }
 
     fs := FocusScope {
@@ -269,6 +287,193 @@ export component ValueBar inherits Rectangle {
                 root.released(root.drag-value);
             }
         }
+        scroll-event(e) => {
+            if (!root.wheel || e.delta-y == 0) {
+                return reject;
+            }
+            root.released(clamp(root.value + (e.delta-y > 0 ? root.step : -root.step), 0, 1));
+            accept
+        }
+    }
+}
+
+// The label that follows the pointer along a value bar (a time, a volume).
+export component Bubble inherits Rectangle {
+    in property <string> text;
+    width: label.preferred-width + 14px;
+    height: 22px;
+    border-radius: 6px;
+    background: Theme.float;
+    border-width: 1px;
+    border-color: Theme.line;
+    drop-shadow-blur: 10px;
+    drop-shadow-color: #00000080;
+    label := Text {
+        text: root.text;
+        color: Theme.ivory;
+        font-size: 11px;
+        font-weight: 600;
+    }
+}
+
+// On or off.
+export component Switch inherits Rectangle {
+    in property <bool> on;
+    in property <string> label;
+    callback toggled();
+    width: 40px;
+    height: 24px;
+    border-radius: 12px;
+    background: root.on ? Theme.amber : #FFD9B82B;
+    animate background { duration: 160ms; easing: ease-out; }
+    accessible-role: switch;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-action-default => {
+        root.toggled();
+    }
+    // The thumb stretches a little under the finger, towards where it's going.
+    Rectangle {
+        width: ta.pressed ? 24px : 20px;
+        height: 20px;
+        x: root.on ? parent.width - self.width - 2px : 2px;
+        border-radius: 10px;
+        background: root.on ? Theme.carbon : Theme.ivory;
+        animate x, width { duration: 180ms; easing: cubic-bezier(0.3, 1.2, 0.4, 1); }
+    }
+    fs := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == " " || e.text == Key.Return) {
+                root.toggled();
+                return accept;
+            }
+            reject
+        }
+    }
+    if fs.has-focus: Rectangle {
+        x: -3px;
+        y: -3px;
+        width: root.width + 6px;
+        height: root.height + 6px;
+        border-radius: 15px;
+        border-width: 2px;
+        border-color: Theme.ivory;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.toggled();
+        }
+    }
+}
+
+// A choice among a few, on a track the picked one's thumb slides along.
+export component Segmented inherits Rectangle {
+    in property <[string]> labels;
+    in property <int> at;
+    // This one has nothing to show: dimmed (-1: none).
+    in property <int> dimmed: -1;
+    callback picked(int);
+    property <length> cell: (root.width - 4px) / max(1, root.labels.length);
+    height: 32px;
+    border-radius: 9px;
+    background: #00000059;
+    Rectangle {
+        x: 2px + root.at * root.cell;
+        y: 2px;
+        width: root.cell;
+        height: parent.height - 4px;
+        border-radius: 7px;
+        background: Theme.fill-hover;
+        border-width: 1px;
+        border-color: Theme.line;
+        animate x { duration: 220ms; easing: cubic-bezier(0.2, 0.9, 0.25, 1); }
+    }
+    for label[i] in root.labels: Rectangle {
+        x: 2px + i * root.cell;
+        width: root.cell;
+        accessible-role: tab;
+        accessible-label: label;
+        accessible-item-selected: root.at == i;
+        accessible-action-default => {
+            root.picked(i);
+        }
+        fs := FocusScope {
+            focus-on-click: false;
+            key-pressed(e) => {
+                if (e.text == " " || e.text == Key.Return) {
+                    root.picked(i);
+                    return accept;
+                }
+                reject
+            }
+        }
+        if fs.has-focus: Rectangle {
+            border-radius: 8px;
+            border-width: 2px;
+            border-color: Theme.amber;
+        }
+        ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                root.picked(i);
+            }
+        }
+        Text {
+            text: label;
+            color: root.dimmed == i ? Theme.dim : root.at == i || ta.has-hover ? Theme.ivory : Theme.beige;
+            font-size: 12px;
+            font-weight: 600;
+        }
+    }
+}
+
+// One of a row of filters; the picked one is lit.
+export component Chip inherits Rectangle {
+    in property <string> text;
+    in property <bool> picked;
+    in property <length> size: 32px;
+    callback clicked();
+    width: label.preferred-width + 26px;
+    height: root.size;
+    border-radius: root.size / 2;
+    background: root.picked ? Theme.ivory : ta.has-hover ? Theme.fill-hover : Theme.fill;
+    animate background { duration: 120ms; }
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.picked;
+    accessible-action-default => {
+        root.clicked();
+    }
+    fs := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == " " || e.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    if fs.has-focus: Rectangle {
+        border-radius: root.border-radius;
+        border-width: 2px;
+        border-color: Theme.amber;
+    }
+    label := Text {
+        text: root.text;
+        color: root.picked ? Theme.carbon : Theme.ivory;
+        font-size: root.size < 32px ? 12px : 13px;
+        font-weight: 600;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
     }
 }
 
@@ -282,11 +487,11 @@ export component PillButton inherits Rectangle {
     min-width: label.preferred-width + (icon != "" ? 54px : 36px);
     border-radius: 17px;
     background: primary ? (ta.pressed ? Theme.amber.darker(0.2) : ta.has-hover ? Theme.amber.brighter(0.08) : Theme.amber)
-        : (ta.pressed ? #F1E5D214 : ta.has-hover ? #F1E5D224 : #F1E5D21A);
+        : (ta.pressed ? Theme.fill : ta.has-hover ? #FFC79433 : #FFC79421);
     border-width: primary ? 0 : 1px;
     border-color: #F1E5D214;
     drop-shadow-blur: primary ? 18px : 0;
-    drop-shadow-color: primary ? #E9A15F55 : transparent;
+    drop-shadow-color: primary ? Theme.amber.with-alpha(0.33) : transparent;
     accessible-role: button;
     accessible-label: root.text;
     accessible-action-default => {

@@ -16,14 +16,14 @@ use std::time::Duration;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    ExecuteScriptCompletedHandler, NavigationCompletedEventHandler,
+    ExecuteScriptCompletedHandler, NavigationCompletedEventHandler, TrySuspendCompletedHandler,
     WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{E_POINTER, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, PWSTR, w};
+use windows::core::{HSTRING, Interface, PWSTR, w};
 
 const EJS_LIB_JS: &str = include_str!("../js/yt.solver.lib.min.js");
 const EJS_CORE_JS: &str = include_str!("../js/yt.solver.core.min.js");
@@ -33,6 +33,10 @@ const SOLVER_PROFILE: &str = "solver";
 const WM_SOLVER_WAKE: u32 = WM_APP + 1;
 const WM_SOLVER_QUIT: u32 = WM_APP + 2;
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// With nothing asked of it this long, the browser is suspended: it keeps what it has loaded but
+/// gives its memory back (it's needed for a moment per song, and holds 100 MB otherwise).
+const REST_AFTER_MS: u32 = 15_000;
+const REST_TIMER: usize = 1;
 
 const WORKER_HARNESS_JS: &str = r#"
 const players = Object.create(null);
@@ -210,7 +214,11 @@ impl Drop for WorkerHandle {
 }
 
 struct ThreadState {
+    hwnd: HWND,
     webview: Option<ICoreWebView2>,
+    controller: Option<ICoreWebView2Controller>,
+    /// Suspended until the next job (see [`REST_AFTER_MS`]).
+    resting: bool,
     rx: mpsc::Receiver<Job>,
     pending: HashMap<u64, mpsc::Sender<Result<Value, String>>>,
     queued: Vec<Job>,
@@ -233,6 +241,11 @@ impl Solver {
             profile_root,
             worker: Mutex::new(None),
         }
+    }
+
+    /// Ends the browser; the next call starts another, with nothing loaded.
+    pub fn stop(&self) {
+        *self.worker.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub fn bg_snapshot(
@@ -375,7 +388,10 @@ fn run_thread_inner(
     let hwnd = create_hidden_window()?;
     STATE.with(|s| {
         *s.borrow_mut() = Some(ThreadState {
+            hwnd,
             webview: None,
+            controller: None,
+            resting: false,
             rx: job_rx,
             pending: HashMap::new(),
             queued: Vec::new(),
@@ -482,16 +498,14 @@ fn run_thread_inner(
                             let res = if v["ok"].as_bool() == Some(true) {
                                 Ok(v["value"].clone())
                             } else {
-                                Err(v["error"]
-                                    .as_str()
-                                    .unwrap_or("solver JS error")
-                                    .to_string())
+                                Err(v["error"].as_str().unwrap_or("solver JS error").to_string())
                             };
                             STATE.with(|s| {
                                 if let Some(st) = s.borrow_mut().as_mut()
                                     && let Some(tx) = st.pending.remove(&id)
                                 {
                                     let _ = tx.send(res);
+                                    st.rest_later();
                                 }
                             });
                         }
@@ -563,6 +577,7 @@ fn run_thread_inner(
         STATE.with(|s| {
             if let Some(st) = s.borrow_mut().as_mut() {
                 st.webview = Some(webview.clone());
+                st.controller = Some(controller.clone());
             }
         });
         webview
@@ -586,7 +601,56 @@ fn run_thread_inner(
 
 use std::rc::Rc;
 
+impl ThreadState {
+    /// Suspends the browser once it has been idle a while (starting the wait again).
+    fn rest_later(&self) {
+        unsafe {
+            SetTimer(Some(self.hwnd), REST_TIMER, REST_AFTER_MS, None);
+        }
+    }
+
+    fn rest(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), REST_TIMER);
+        }
+        if self.resting || !self.pending.is_empty() || !self.queued.is_empty() {
+            return;
+        }
+        let (Some(c), Some(w)) = (&self.controller, &self.webview) else {
+            return;
+        };
+        // Only a hidden browser can be suspended.
+        let Ok(w) = w.cast::<ICoreWebView2_3>() else {
+            return;
+        };
+        self.resting = true;
+        unsafe {
+            let _ = c.SetIsVisible(false);
+            let _ = w.TrySuspend(&TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(()))));
+        }
+    }
+
+    fn wake(&mut self) {
+        if !std::mem::take(&mut self.resting) {
+            return;
+        }
+        unsafe {
+            if let Some(w) = &self.webview
+                && let Ok(w) = w.cast::<ICoreWebView2_3>()
+            {
+                let _ = w.Resume();
+            }
+            if let Some(c) = &self.controller {
+                let _ = c.SetIsVisible(true);
+            }
+        }
+    }
+}
+
 fn flush_queued(st: &mut ThreadState) {
+    if !st.queued.is_empty() {
+        st.wake();
+    }
     let Some(wv) = st.webview.as_ref() else {
         return;
     };
@@ -643,6 +707,14 @@ extern "system" fn solver_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             st.queued.push(job);
                         }
                         flush_queued(st);
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == REST_TIMER => {
+                STATE.with(|s| {
+                    if let Some(st) = s.borrow_mut().as_mut() {
+                        st.rest();
                     }
                 });
                 LRESULT(0)

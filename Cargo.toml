@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["core", "signin", "app", "together"]
+members = ["core", "signin", "app", "together", "spotify", "apple", "deck"]
 # The audio test harness is local only and builds on its own.
 exclude = ["cli"]
 
@@ -10,6 +10,8 @@ publish = false
 
 [patch.crates-io]
 rusty-opus = { path = "vendor/rusty-opus" }
+# Upstream ends the program when an account isn't Premium; ours says so and carries on.
+librespot-core = { path = "vendor/librespot-core" }
 
 [profile.release]
 debug = 1

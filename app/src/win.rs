@@ -1,7 +1,8 @@
 //! Windows integration: dark title bar, the media flyout (media keys), taskbar buttons,
 //! minimize/restore notifications and trimming memory while minimized.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
 use windows::Media::{
     MediaPlaybackStatus, MediaPlaybackType, PlaybackPositionChangeRequestedEventArgs,
     SystemMediaTransportControls, SystemMediaTransportControlsButton,
@@ -10,7 +11,7 @@ use windows::Media::{
 use windows::Storage::Streams::RandomAccessStreamReference;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
-use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
+use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, ValidateRect};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
 };
@@ -26,7 +27,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, HICON, ICONINFO, IsIconic, RegisterWindowMessageW, SIZE_MAXIMIZED,
     SIZE_MINIMIZED, SIZE_RESTORED, SPI_SETWORKAREA, WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_SETTINGCHANGE, WM_SIZE, WM_WINDOWPOSCHANGED, WM_XBUTTONUP,
+    WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WM_WINDOWPOSCHANGED, WM_XBUTTONUP,
 };
 use windows::core::{HSTRING, w};
 
@@ -59,6 +60,71 @@ pub fn dpi_aware() {
         if let Err(e) = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) {
             log::warn!("DPI awareness: {e}");
         }
+    }
+}
+
+/// The first Ember running listens on this; another one started signals it and leaves, so two
+/// never write the same settings, queue and listening log. A development build is on its own.
+const SHOW_EVENT: windows::core::PCWSTR = if cfg!(debug_assertions) {
+    w!("Local\\EmberShowDev")
+} else {
+    w!("Local\\EmberShow")
+};
+
+/// Whether this is the only Ember running. If not, the other one is asked to show itself.
+/// `waits`: the other one is on its way out (it restarts into an update).
+/// `show` runs, on its own thread, whenever a later one asks.
+pub fn only_one(waits: bool, show: impl Fn() + Send + 'static) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+    use windows::Win32::System::Threading::{
+        CreateEventW, INFINITE, SetEvent, WaitForSingleObject,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let event = loop {
+        let (event, other) = unsafe {
+            let e = CreateEventW(None, false, false, SHOW_EVENT);
+            (e, GetLastError() == ERROR_ALREADY_EXISTS)
+        };
+        let Ok(event) = event else {
+            return true; // Can't tell: better two than none.
+        };
+        if !other {
+            break event;
+        }
+        let leaving = waits && std::time::Instant::now() < until;
+        unsafe {
+            if !leaving {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                let _ = SetEvent(event);
+            }
+            let _ = CloseHandle(event);
+        }
+        if !leaving {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    // Open for as long as this one runs.
+    let event = event.0 as isize;
+    let _ = std::thread::Builder::new()
+        .name("show".into())
+        .spawn(move || {
+            while unsafe { WaitForSingleObject(HANDLE(event as _), INFINITE) }.0 == 0 {
+                show();
+            }
+        });
+    true
+}
+
+/// Brings the window up from the taskbar and to the front.
+pub fn show_window(hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, SetForegroundWindow, ShowWindow};
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
     }
 }
 
@@ -146,6 +212,22 @@ fn emit(r: Remote) {
     });
 }
 
+/// The least time between two of the stage's frames: just under a 120th of a second, so a frame
+/// that is due isn't put off for being a hair early.
+const STAGE_GAP: Duration = Duration::from_micros(7_100);
+
+/// Whether a frame at `now` would follow the last one too closely; if not, it's the last one.
+fn too_soon(now: Instant) -> bool {
+    thread_local!(static LAST: Cell<Option<Instant>> = const { Cell::new(None) });
+    LAST.with(|last| {
+        let soon = last.get().is_some_and(|t| now - t < STAGE_GAP);
+        if !soon {
+            last.set(Some(now));
+        }
+        soon
+    })
+}
+
 unsafe extern "system" fn subclass(
     hwnd: HWND,
     msg: u32,
@@ -155,6 +237,15 @@ unsafe extern "system" fn subclass(
     _data: usize,
 ) -> LRESULT {
     match msg {
+        // The stage draws no more often than it shows anything new. (Slint paints once more on
+        // the tick after each change, with nothing new to show, which doubled its work; a change
+        // that comes too soon asks again on its next tick.)
+        WM_PAINT
+            if STAGED.load(std::sync::atomic::Ordering::Relaxed) && too_soon(Instant::now()) =>
+        {
+            let _ = unsafe { ValidateRect(Some(hwnd), None) };
+            return LRESULT(0);
+        }
         // The size type alone isn't reliable (a restored-size message can arrive while still
         // minimized), so ask the window itself.
         WM_SIZE => match wp.0 as u32 {
@@ -451,6 +542,28 @@ fn glyph(g: Glyph) -> HICON {
 }
 
 /// Puts text on the clipboard.
+/// Opens a web page in the default browser.
+pub fn open_url(url: &str) {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{HSTRING, w};
+    // Never a program or a file.
+    if !url.starts_with("https://") {
+        return;
+    }
+    // SAFETY: both strings outlive the call.
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &HSTRING::from(url),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
 pub fn copy_text(hwnd: HWND, text: &str) {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::DataExchange::{
@@ -501,6 +614,37 @@ pub fn paste_text(hwnd: HWND) -> Option<String> {
     }
 }
 
+/// Windows' own window for choosing a file. Runs until it's closed: on a thread of its own.
+pub fn pick_file(owner: isize, what: &str, patterns: &str) -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+    use windows::core::{HSTRING, PCWSTR};
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()?;
+        let pick = || -> windows::core::Result<std::path::PathBuf> {
+            let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            let (what, patterns) = (HSTRING::from(what), HSTRING::from(patterns));
+            d.SetFileTypes(&[COMDLG_FILTERSPEC {
+                pszName: PCWSTR(what.as_ptr()),
+                pszSpec: PCWSTR(patterns.as_ptr()),
+            }])?;
+            // Cancelled is an error here too.
+            d.Show(Some(HWND(owner as *mut _)))?;
+            let name = d.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = name.to_string();
+            CoTaskMemFree(Some(name.0 as *const _));
+            Ok(path?.into())
+        };
+        let r = pick();
+        CoUninitialize();
+        r.ok()
+    }
+}
+
 // ---- window placement --------------------------------------------------------------------------
 
 /// Where the window was, in screen pixels: its restored (not maximized) rectangle, and whether
@@ -546,7 +690,7 @@ pub fn place(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, maximized: bool) {
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        SW_MAXIMIZE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow,
+        SW_MAXIMIZE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow,
     };
     let want = RECT {
         left: x,
@@ -563,16 +707,42 @@ pub fn place(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, maximized: bool) {
         return;
     }
     let work = mi.rcWork;
-    let w = w.min(work.right - work.left).max(200);
-    let h = h.min(work.bottom - work.top).max(200);
-    let x = x.clamp(work.left, work.right - w);
-    let y = y.clamp(work.top, work.bottom - h);
     unsafe {
+        // Onto its monitor first: when that has another scale, Windows resizes the window by the
+        // difference as it arrives, so its size is given once it's there.
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            work.left,
+            work.top,
+            0,
+            0,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE,
+        );
+        // Never smaller than the window's own least (900 x 600), as far as the screen has room.
+        let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as i32;
+        let (w, h, x, y) = fitted((x, y, w, h), (900 * dpi / 96, 600 * dpi / 96), work);
         let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
         if maximized {
             let _ = ShowWindow(hwnd, SW_MAXIMIZE);
         }
     }
+}
+
+/// A window's (x, y, w, h) made to fit `work`: (w, h, x, y), at least `least` where that fits.
+fn fitted(
+    (x, y, w, h): (i32, i32, i32, i32),
+    least: (i32, i32),
+    work: windows::Win32::Foundation::RECT,
+) -> (i32, i32, i32, i32) {
+    let w = w.max(least.0).min(work.right - work.left);
+    let h = h.max(least.1).min(work.bottom - work.top);
+    (
+        w,
+        h,
+        x.clamp(work.left, work.right - w),
+        y.clamp(work.top, work.bottom - h),
+    )
 }
 
 // ---- the stage ---------------------------------------------------------------------------------
@@ -765,4 +935,50 @@ pub fn reduced_motion() -> bool {
         )
     };
     ok.is_ok() && !on.as_bool()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_stage_draws_at_most_120_frames_a_second() {
+        // Asked every 4 ms, as on a 240 Hz display, it draws every other time.
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let drawn = (0..250).filter(|&k| !too_soon(at(k * 4))).count();
+        assert_eq!(drawn, 125);
+        // On a slower display, every time.
+        assert!((1..60).all(|k| !too_soon(at(1000 + k * 16))));
+    }
+
+    #[test]
+    fn a_shrunken_or_lost_window_comes_back_whole() {
+        let work = windows::Win32::Foundation::RECT {
+            left: 2560,
+            top: 0,
+            right: 4480,
+            bottom: 1032,
+        };
+        // As older versions saved it: smaller each time it moved between scales.
+        assert_eq!(
+            fitted((3446, 351, 162, 161), (900, 600), work),
+            (900, 600, 3446, 351)
+        );
+        assert_eq!(
+            fitted((9000, -50, 1280, 800), (900, 600), work),
+            (1280, 800, 3200, 0)
+        );
+        // A screen with less room than that.
+        let small = windows::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 500,
+        };
+        assert_eq!(
+            fitted((10, 10, 1280, 800), (900, 600), small),
+            (800, 500, 0, 0)
+        );
+    }
 }

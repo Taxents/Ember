@@ -9,6 +9,8 @@
 /PLAN.md
 /IMPLEMENTATION.md
 /FIXES.md
+/docs/REVIEW.md
+/docs/screenshots/redesign-before-after.png
 # The audio test harness (cargo run --manifest-path cli/Cargo.toml).
 /cli
 # Dev scripts; cutting a release stays.

@@ -1,7 +1,7 @@
 //! Artwork: fetched at the size it's shown, cached on disk, decoded on a worker, and kept in a
 //! small in-memory cache that's emptied when the window is minimized.
 //!
-//! Only `https://` images from YouTube's, Google's and fanart.tv's image hosts are fetched: URLs
+//! Only `https://` images from the services' and fanart.tv's image hosts are fetched: URLs
 //! can come from a Listen Along guest, and a request to any other host would tell it our address.
 
 use music_core::paths::{cache_dir, write_atomic};
@@ -15,30 +15,60 @@ use std::time::{Duration, SystemTime};
 const MEMORY_ITEMS: usize = 200;
 /// What the decoded images in memory may add up to (banners are large).
 const MEMORY_BYTES: usize = 96 << 20;
+/// The same while on stage, where the pages' pictures aren't seen: the last few songs' large
+/// artwork. (What the pages show stays with them, so they're there at once on the way back.)
+const STAGE_BYTES: usize = 12 << 20;
 const DISK_BYTES: u64 = 300 * 1024 * 1024;
 /// Image hosts fetched from (each also covers its subdomains). gstatic.com serves the fixed
 /// covers (Liked Music, Episodes for later).
 /// music.youtube.com is allowed only under `MIX_ART`, which draws the generated covers (Replay,
 /// Discover Mix, Supermix).
-const HOSTS: [&str; 5] = [
+const HOSTS: [&str; 8] = [
     "ytimg.com",
     "googleusercontent.com",
     "ggpht.com",
     "gstatic.com",
     "fanart.tv",
+    "scdn.co",
+    "spotifycdn.com",
+    "mzstatic.com",
 ];
+/// A wide banner is at most this wide.
+const WIDE: u32 = 1600;
 const MIX_ART: &str = "music.youtube.com/image/";
 
 /// The URL to fetch for showing `thumbs` at `px` physical pixels square.
 pub fn url_for(thumbs: &[Thumb], px: u32) -> Option<String> {
     let t = best_thumb(thumbs, px)?;
     Some(
-        if t.url.contains("googleusercontent.com") || t.url.contains("ggpht.com") {
+        if t.url.contains("googleusercontent.com")
+            || t.url.contains("ggpht.com")
+            || t.url.contains("{w}")
+        {
             sized(&t.url, px, px)
         } else {
-            t.url.clone()
+            // The address says nothing about size: said here, so a picture kept small for the
+            // sidebar isn't the one stretched over a card (see [`address`]).
+            format!("{}#{px}", t.url)
         },
     )
+}
+
+/// The widest of `thumbs`, for a banner across the page.
+pub fn wide_url(thumbs: &[Thumb]) -> Option<String> {
+    let t = thumbs.iter().max_by_key(|t| t.width)?;
+    let w = t.width.clamp(1, WIDE);
+    let h = (t.height as u64 * w as u64 / t.width.max(1) as u64) as u32;
+    Some(if t.url.contains("{w}") {
+        sized(&t.url, w, h.max(1))
+    } else {
+        t.url.clone()
+    })
+}
+
+/// `url` without the size [`url_for`] may have put after it.
+pub fn address(url: &str) -> &str {
+    url.split('#').next().unwrap_or(url)
 }
 
 /// The URL to fetch `url` from: `https://` on one of `HOSTS`. Scheme-relative ones (`//host/…`,
@@ -124,6 +154,11 @@ impl<V: Clone> Lru<V> {
             self.total -= (self.weight)(&old);
         }
         self.order.insert(self.tick, key);
+        self.shed();
+    }
+
+    /// Drops what's over the limits, the least recently used first.
+    fn shed(&mut self) {
         // The newest entry always stays, however heavy.
         while self.map.len() > self.cap || (self.total > self.budget && self.map.len() > 1) {
             let Some((_, k)) = self.order.pop_first() else {
@@ -226,6 +261,12 @@ impl Images {
         self.mem.insert(url.to_string(), img);
     }
 
+    /// Keeps less in memory while on stage (`true`), and as much as usual after it.
+    pub fn on_stage(&mut self, on: bool) {
+        self.mem.budget = if on { STAGE_BYTES } else { MEMORY_BYTES };
+        self.mem.shed();
+    }
+
     /// Forgets every decoded image (on minimize). Disk copies stay.
     pub fn clear(&mut self) {
         self.mem.clear();
@@ -252,6 +293,7 @@ pub fn wide_key(url: &str) -> String {
 /// The image decoded, from the disk cache or the network (then cached). A cached file that
 /// doesn't decode (cut short, say) is deleted and fetched again, once.
 pub(crate) fn decoded(url: &str) -> Option<image::RgbaImage> {
+    let url = address(url);
     let path = disk_path(url);
     if let Ok(b) = std::fs::read(&path) {
         // Read now: pruning goes by when a file was last used, not written.
@@ -324,6 +366,12 @@ fn load(url: &str, px: u32) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
     ))
 }
 
+/// A banner's opacity at row `y` of `h`: it melts into the room over its lower part.
+fn melt(y: u32, h: u32) -> u8 {
+    let t = ((y as f32 / (h.max(2) - 1) as f32 - 0.5) / 0.5).clamp(0.0, 1.0);
+    ((1.0 - t * t * (3.0 - 2.0 * t)) * 255.0) as u8
+}
+
 /// The cover's middle band in a 3:1 banner shape, blurred and darkened, darker still on the left
 /// (under the title). It's made small: the blur is
 /// cheap at this size and the GPU's smooth scaling softens it further.
@@ -334,15 +382,15 @@ fn load_blurred(url: &str) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
     let crop = image::imageops::crop_imm(&img, 0, (h - band) / 2, w, band).to_image();
     let small = image::imageops::resize(&crop, 192, 64, image::imageops::FilterType::Triangle);
     let mut soft = image::imageops::blur(&small, 5.0);
-    let sw = soft.width();
+    let (sw, sh) = soft.dimensions();
     let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
-    for (x, _, p) in soft.enumerate_pixels_mut() {
+    for (x, y, p) in soft.enumerate_pixels_mut() {
         let fx = x as f32 / (sw - 1) as f32;
         let left = 1.0 - 0.55 * (1.0 - smooth((fx / 0.55).min(1.0)));
         for c in &mut p.0[..3] {
-            *c = (*c as f32 * 0.42 * left) as u8;
+            *c = (*c as f32 * 0.46 * left) as u8;
         }
-        p.0[3] = 255;
+        p.0[3] = melt(y, sh);
     }
     Some(SharedPixelBuffer::clone_from_slice(
         soft.as_raw(),
@@ -358,18 +406,19 @@ fn load_wide(url: &str) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
     let (w, h) = img.dimensions();
     let band = (w / 3).clamp(1, h);
     img = image::imageops::crop_imm(&img, 0, (h - band) / 6, w, band).to_image();
-    if img.width() > 1600 {
-        let h = (img.height() as u64 * 1600 / img.width() as u64) as u32;
-        img = image::imageops::resize(&img, 1600, h.max(1), image::imageops::FilterType::Triangle);
+    if img.width() > WIDE {
+        let h = (img.height() as u64 * WIDE as u64 / img.width() as u64) as u32;
+        img = image::imageops::resize(&img, WIDE, h.max(1), image::imageops::FilterType::Triangle);
     }
     let (w, h) = img.dimensions();
     let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
-    for (x, _, p) in img.enumerate_pixels_mut() {
+    for (x, y, p) in img.enumerate_pixels_mut() {
         let fx = x as f32 / (w.max(2) - 1) as f32;
         let left = 1.0 - 0.5 * (1.0 - smooth((fx / 0.6).min(1.0)));
         for c in &mut p.0[..3] {
             *c = (*c as f32 * 0.82 * left) as u8;
         }
+        p.0[3] = melt(y, h);
     }
     Some(SharedPixelBuffer::clone_from_slice(img.as_raw(), w, h))
 }
@@ -492,5 +541,29 @@ mod tests {
         assert_eq!((c.peek("d"), c.map.len(), c.total), (Some(500), 1, 500));
         c.clear();
         assert_eq!(c.total, 0);
+    }
+
+    #[test]
+    fn less_is_kept_on_stage() {
+        let picture = |px: u32| Image::from_rgba8(SharedPixelBuffer::new(px, px));
+        let mut i = Images::new();
+        for k in 0..20 {
+            i.insert(&format!("page {k}"), picture(500));
+        }
+        i.on_stage(true);
+        assert!(i.mem.total <= STAGE_BYTES);
+        // An evening of songs' large artwork: the last few stay, the rest go.
+        for k in 0..50 {
+            i.insert(&format!("song {k}"), picture(800));
+        }
+        assert!(i.mem.total <= STAGE_BYTES);
+        assert!(i.peek("song 49").is_some() && i.peek("song 47").is_some());
+        assert!(i.peek("song 30").is_none() && i.peek("page 19").is_none());
+        // Back in the window there's room again.
+        i.on_stage(false);
+        for k in 0..20 {
+            i.insert(&format!("page {k}"), picture(500));
+        }
+        assert!(i.peek("page 0").is_some());
     }
 }

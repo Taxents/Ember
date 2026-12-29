@@ -1,6 +1,6 @@
 // The now-playing bar along the bottom of the window.
 
-import { Theme, Icon, IconButton, ValueBar, Art } from "widgets.slint";
+import { Bubble, Theme, Icon, IconButton, ValueBar, Art } from "widgets.slint";
 import { Ui, Fmt } from "types.slint";
 
 // ---- now-playing bar ------------------------------------------------------------------------
@@ -8,14 +8,18 @@ import { Ui, Fmt } from "types.slint";
 export component NowPlayingBar inherits Rectangle {
     height: 84px;
     // The sidebar's glass, with the same hairline where it meets the page.
-    background: Theme.sidebar;
+    background: Theme.glass;
     property <float> progress: Ui.np.duration-ms > 0 ? Ui.np.position-ms / Ui.np.duration-ms : 0;
-    property <length> centre-w: clamp(root.width * 0.38, 360px, 620px);
+    // The centre gives way before the buttons on the right do (they and the full volume bar need
+    // 406px with their margins), then the volume bar gets shorter.
+    property <length> centre-w: max(240px, min(root.width * 0.38, 620px, root.width - 2 * 406px));
+    property <length> gap: root.width < 1000px ? 4px : 12px;
+    property <length> volume-w: clamp((root.width - root.centre-w) / 2 - 32px - 270px + 2 * (12px - root.gap), 40px, 104px);
 
     Rectangle {
         y: 0;
         height: 1px;
-        background: Theme.smoke;
+        background: Theme.line;
     }
 
     // Left: artwork and titles; right-click for the song's menu (song, album, artists…).
@@ -145,7 +149,7 @@ export component NowPlayingBar inherits Rectangle {
                 border-radius: 18px;
                 background: pp.pressed ? Theme.amber.darker(0.15) : pp.has-hover ? Theme.amber.brighter(0.08) : Theme.amber;
                 drop-shadow-blur: 12px;
-                drop-shadow-color: #E9A15F44;
+                drop-shadow-color: Theme.amber.with-alpha(0.27);
                 accessible-role: button;
                 accessible-label: Ui.np.playing ? "Pause" : "Play";
                 accessible-action-default => {
@@ -240,6 +244,12 @@ export component NowPlayingBar inherits Rectangle {
                 vertical-alignment: center;
             }
 
+            if seek.pointed && Ui.np.active && Ui.np.duration-ms > 0 && !Ui.np-live: Bubble {
+                x: clamp(seek.x + seek.drag-value * seek.width - self.width / 2, 0px, parent.width - self.width);
+                y: -26px;
+                text: Fmt.time(seek.drag-value * Ui.np.duration-ms);
+            }
+
             seek := ValueBar {
                 x: 50px;
                 width: parent.width - 100px;
@@ -290,7 +300,7 @@ export component NowPlayingBar inherits Rectangle {
 
         // A gap between groups: like · panels · sound and sharing · volume.
         Rectangle {
-            width: 12px;
+            width: root.gap;
         }
 
         Rectangle {
@@ -334,10 +344,10 @@ export component NowPlayingBar inherits Rectangle {
         }
 
         Rectangle {
-            width: 12px;
+            width: root.gap;
         }
 
-        Rectangle {
+        if Ui.can-equalize: Rectangle {
             width: 32px;
             IconButton {
                 icon: "eq";
@@ -423,10 +433,20 @@ export component NowPlayingBar inherits Rectangle {
         }
 
         Rectangle {
-            width: 104px;
-            ValueBar {
+            width: root.volume-w;
+            if volume.dragging: Bubble {
+                x: 8px + volume.drag-value * volume.width - self.width / 2;
+                y: parent.height / 2 - 34px;
+                text: round(volume.drag-value * 100) + "%";
+            }
+            volume := ValueBar {
+                wheel: true;
+                released(v) => {
+                    Ui.volume = v;
+                    Ui.set-volume(v);
+                }
                 x: 8px;
-                width: 96px;
+                width: parent.width - 8px;
                 thickness: 4px;
                 label: "Volume";
                 value: Ui.volume;

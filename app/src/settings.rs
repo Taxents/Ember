@@ -3,6 +3,7 @@
 use music_core::audio::EqSettings;
 use music_core::paths::{config_dir, write_atomic};
 use music_core::player::Repeat;
+use music_core::service::Service;
 use music_core::yt::model::{Chip, Track};
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +41,12 @@ pub struct Settings {
     pub song_accent: bool,
     /// Songs played are logged (on this PC only) for the Artists page's stats.
     pub listening_history: bool,
+    /// The music service signed in to (last).
+    pub service: Service,
+    /// Spotify's Client ID, when one was typed in.
+    pub spotify_client_id: String,
+    /// Shown under the empty search field, latest first (kept with the listening history).
+    pub recent_searches: Vec<String>,
 }
 
 impl Default for Settings {
@@ -62,6 +69,9 @@ impl Default for Settings {
             discord: true,
             song_accent: true,
             listening_history: true,
+            service: Service::default(),
+            spotify_client_id: String::new(),
+            recent_searches: Vec::new(),
         }
     }
 }

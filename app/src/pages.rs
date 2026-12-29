@@ -2,11 +2,14 @@
 //! tracks, blocks (headed track lists and card shelves) and a card grid, which the app then lays
 //! out as rows.
 
+use crate::search::{self, Heard};
 use crate::{Card, PageKind, Route, stats};
 use music_core::Result;
 use music_core::lyrics::{self, Lyrics};
-use music_core::yt::Client;
+use music_core::service::{Client, Service};
 use music_core::yt::model::*;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 /// How the current page continues.
 #[derive(Clone)]
@@ -167,12 +170,69 @@ fn feed_ref(id: &str) -> BrowseRef {
     }
 }
 
+/// The page Spotify's and Apple Music's ids open: `spotify:album:…`, `apple:artist:…`.
+fn kind_of(id: &str) -> Option<PageKind> {
+    let (service, rest) = id.split_once(':')?;
+    if !matches!(service, "spotify" | "apple") {
+        return None;
+    }
+    Some(match rest.split_once(':')?.0 {
+        "track" | "song" => PageKind::Song,
+        "album" => PageKind::Album,
+        "artist" => PageKind::Artist,
+        "playlist" => PageKind::Playlist,
+        _ => return None,
+    })
+}
+
+/// The page a link to the service in use opens, when that's what was pasted.
+pub fn pasted(service: Service, text: &str) -> Option<Route> {
+    let text = text.trim();
+    let id = match service {
+        // Its own look at links knows YouTube's many shapes (`yt::uploads::pasted`).
+        Service::YouTube => return None,
+        Service::Spotify if text.starts_with("spotify:") => text.to_string(),
+        Service::Spotify => {
+            let path = text.split_once("open.spotify.com/")?.1;
+            let path = path.split(['?', '#']).next()?;
+            let mut parts = path.split('/').filter(|p| !p.starts_with("intl-"));
+            format!("spotify:{}:{}", parts.next()?, parts.next()?)
+        }
+        Service::Apple => {
+            let path = text.split_once("music.apple.com/")?.1;
+            let (path, query) = path.split_once('?').unwrap_or((path, ""));
+            // us/album/name/123, or us/album/123; `?i=` names one of its songs.
+            let kind = path.split('/').nth(1)?;
+            let id = path.trim_end_matches('/').rsplit('/').next()?;
+            match query.split('&').find_map(|q| q.strip_prefix("i=")) {
+                Some(song) => format!("apple:song:{song}"),
+                None => format!("apple:{kind}:{id}"),
+            }
+        }
+    };
+    let last = id.rsplit(':').next()?;
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'.' || b == b'-';
+    (!last.is_empty() && last.bytes().all(plain)).then_some(())?;
+    Some(Route {
+        kind: kind_of(&id)?,
+        id,
+        title: String::new(),
+    })
+}
+
 /// Where a browse link leads in the app.
 pub fn route_for(r: &BrowseRef, title: &str) -> Route {
     if let Some(radio) = crate::radio::route(&r.browse_id, title) {
         return radio;
     }
     let id = &r.browse_id;
+    if let Some(kind) = kind_of(id) {
+        return Route {
+            kind,
+            id: id.clone(),
+            title: title.into(),
+        };
+    }
     let (kind, id) = if id.starts_with("VL") {
         (PageKind::Playlist, id.clone())
     } else if id.starts_with("MPRE") {
@@ -191,13 +251,30 @@ pub fn route_for(r: &BrowseRef, title: &str) -> Route {
 
 /// Fetches a page (on a worker), with your edits on its songs. `hidden` playlists are left out
 /// of All playlists.
-pub fn load(client: &Client, r: &Route, hidden: &[String]) -> Result<Loaded> {
-    let mut l = fetch(client, r, hidden)?;
+/// `heard`: what you play, which search results go by.
+pub fn load(client: &Arc<Client>, r: &Route, hidden: &[String], heard: &Heard) -> Result<Loaded> {
+    let mut l = fetch(client, r, hidden, heard)?;
     crate::edits::apply_loaded(&mut l);
     Ok(l)
 }
 
-fn fetch(client: &Client, r: &Route, hidden: &[String]) -> Result<Loaded> {
+/// Runs `job` beside the page's own request; what it found, or nothing if it failed.
+fn alongside(
+    what: &'static str,
+    job: impl FnOnce() -> Result<Vec<Track>> + Send + 'static,
+) -> mpsc::Receiver<Vec<Track>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let found = job().unwrap_or_else(|e| {
+            log::warn!("{what}: {e}");
+            Vec::new()
+        });
+        let _ = tx.send(found);
+    });
+    rx
+}
+
+fn fetch(client: &Arc<Client>, r: &Route, hidden: &[String], heard: &Heard) -> Result<Loaded> {
     Ok(match r.kind {
         PageKind::Home => home(client.home()?),
         PageKind::Explore => {
@@ -235,24 +312,34 @@ fn fetch(client: &Client, r: &Route, hidden: &[String]) -> Result<Loaded> {
         }
         PageKind::Song => song(client, &r.id)?,
         PageKind::Search => {
-            // YouTube itself alongside, for the uploads YouTube Music leaves out; a failure
-            // there only loses those.
-            let (music, uploads) = std::thread::scope(|s| {
-                let uploads = s.spawn(|| {
-                    client.uploads(&r.id).unwrap_or_else(|e| {
-                        log::warn!("uploads search: {e}");
-                        Vec::new()
-                    })
-                });
-                (
-                    client.search(&r.id, None),
-                    uploads.join().unwrap_or_default(),
-                )
+            // Its Songs filter alongside, which finds the song meant when the plain search
+            // doesn't, and YouTube itself, for the uploads YouTube Music leaves out. The page
+            // does without either when it fails or keeps it waiting.
+            let (c, q) = (client.clone(), r.id.clone());
+            let songs = alongside("songs search", move || {
+                let found = c.search(&q, Some(SearchFilter::Songs))?;
+                Ok(tracks_of(found.items))
             });
-            Loaded {
-                title: Some(r.title.clone()),
-                ..search(music?, uploads)
-            }
+            let (c, q) = (client.clone(), r.id.clone());
+            let uploads = alongside("uploads search", move || c.uploads(&q));
+            // What it suggests for the same words, too: signed in, both searches can bury the
+            // song (for "after hours", under others by The Weeknd), which suggestions don't.
+            let (c, q) = (client.clone(), r.id.clone());
+            let named = alongside("suggestions", move || Ok(tracks_of(c.suggestions(&q)?.1)));
+            let music = client.search(&r.id, None)?;
+            let mut found = named
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap_or_default();
+            found.retain(|t| t.kind == TrackKind::Song);
+            found.extend(
+                songs
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap_or_default(),
+            );
+            let uploads = uploads
+                .recv_timeout(Duration::from_millis(500))
+                .unwrap_or_default();
+            search::page(&r.id, music, found, uploads, heard)
         }
         PageKind::History => Loaded {
             title: Some(r.title.clone()),
@@ -670,114 +757,6 @@ fn home(f: Feed) -> Loaded {
     l
 }
 
-/// Search: the top results as cards, the songs as a list, then the uploads that score as songs
-/// (YouTube's own, and YouTube Music's), then artists, albums, playlists and videos.
-fn search(s: SearchResults, uploads: Vec<Track>) -> Loaded {
-    let mut top: Vec<Item> = s.top.into_iter().collect();
-    let (mut songs, mut uploaded) = (Vec::new(), Vec::new());
-    let (mut artists, mut albums, mut playlists, mut videos) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for i in s.top_extra.into_iter().chain(s.items) {
-        match i {
-            Item::Track(t) if t.kind == TrackKind::Song && t.upload => uploaded.push(t),
-            Item::Track(t) if t.kind == TrackKind::Song => songs.push(t),
-            Item::Track(_) => videos.push(i),
-            Item::Artist(_) => artists.push(i),
-            Item::Album(_) => albums.push(i),
-            Item::Playlist(_) => playlists.push(i),
-            Item::Link(_) => {}
-        }
-    }
-    // YouTube's uploads after YouTube Music's own, each video once.
-    let mut seen: std::collections::HashSet<String> = top
-        .iter()
-        .chain(&videos)
-        .filter_map(|i| match i {
-            Item::Track(t) => Some(t.video_id.clone()),
-            _ => None,
-        })
-        .chain(songs.iter().chain(&uploaded).map(|t| t.video_id.clone()))
-        .collect();
-    // The artists YouTube Music found: which side of an upload's dash names the artist.
-    let mut known: Vec<String> = Vec::new();
-    for i in top.iter().chain(&artists).chain(&albums).chain(&videos) {
-        match i {
-            Item::Artist(a) => known.push(a.name.clone()),
-            Item::Album(a) => known.extend(a.artists.iter().map(|n| n.name.clone())),
-            Item::Track(t) if !t.upload => known.extend(t.artists.iter().map(|n| n.name.clone())),
-            _ => {}
-        }
-    }
-    known.extend(
-        songs
-            .iter()
-            .flat_map(|t| t.artists.iter().map(|n| n.name.clone())),
-    );
-    known.sort();
-    known.dedup();
-    for mut t in uploads {
-        if !seen.insert(t.video_id.clone()) {
-            continue;
-        }
-        match t.kind {
-            TrackKind::Song => {
-                music_core::yt::uploads::tidy(&mut t, &known);
-                uploaded.push(t);
-            }
-            TrackKind::Video => videos.push(Item::Track(t)),
-        }
-    }
-    // The best of each kind leads, after the top result.
-    for v in [&albums, &playlists] {
-        if let Some(i) = v.first()
-            && !top.contains(i)
-        {
-            top.push(i.clone());
-        }
-    }
-    let shelf = |title: &str, items: Vec<Item>| {
-        Block::Shelf(Shelf {
-            title: title.into(),
-            items,
-            more: None,
-        })
-    };
-    let mut b = Vec::new();
-    if !top.is_empty() {
-        b.push(shelf("Top results", top));
-    }
-    if !songs.is_empty() {
-        songs.truncate(12);
-        b.push(Block::Tracks {
-            title: "Songs".into(),
-            more: None,
-            tracks: songs,
-        });
-    }
-    if !uploaded.is_empty() {
-        uploaded.truncate(12);
-        b.push(Block::Tracks {
-            title: "Songs from YouTube".into(),
-            more: None,
-            tracks: uploaded,
-        });
-    }
-    for (title, items) in [
-        ("Artists", artists),
-        ("Albums", albums),
-        ("Playlists", playlists),
-        ("Videos", videos),
-    ] {
-        if !items.is_empty() {
-            b.push(shelf(title, items));
-        }
-    }
-    Loaded {
-        blocks: b,
-        ..Default::default()
-    }
-}
-
 /// Shelves as blocks. With `lists`, a shelf of songs (an artist's top songs) is a track list.
 fn blocks(shelves: Vec<Shelf>, lists: bool) -> Vec<Block> {
     shelves
@@ -817,9 +796,16 @@ pub fn tracks_of(items: impl IntoIterator<Item = Item>) -> Vec<Track> {
         .collect()
 }
 
-/// Its address on music.youtube.com, for sharing.
+/// Its address on its service's site, for sharing.
 pub fn link(item: &Item) -> String {
     const SITE: &str = "https://music.youtube.com";
+    let id = item_id(item);
+    if let Some((kind, raw)) = id.strip_prefix("spotify:").and_then(|r| r.split_once(':')) {
+        return format!("https://open.spotify.com/{kind}/{raw}");
+    }
+    if let Some((kind, raw)) = id.strip_prefix("apple:").and_then(|r| r.split_once(':')) {
+        return format!("https://music.apple.com/us/{kind}/{raw}");
+    }
     match item {
         Item::Track(t) => format!("{SITE}/watch?v={}", t.video_id),
         Item::Album(a) => format!("{SITE}/browse/{}", a.id),
@@ -844,7 +830,7 @@ fn song(client: &Client, id: &str) -> Result<Loaded> {
         .unwrap_or_default();
     let query = format!("{} {artist}", base_title(&t.title));
     // Everything else at once: each is its own request.
-    let (related, versions, videos, credits, stats, lyrics) = std::thread::scope(|s| {
+    let (related, versions, videos, (released, credits), lyrics) = std::thread::scope(|s| {
         let related = s.spawn(|| match &w.related_id {
             Some(r) => client.related(r).unwrap_or_default(),
             None => Default::default(),
@@ -861,15 +847,13 @@ fn song(client: &Client, id: &str) -> Result<Loaded> {
                 .map(|r| videos_of(&t, &artist, r.top.into_iter().chain(r.items)))
                 .unwrap_or_default()
         });
-        let credits = s.spawn(|| client.credits(id).unwrap_or_default());
-        let stats = s.spawn(|| client.video_stats(id).unwrap_or_default());
+        let about = s.spawn(|| client.about(id));
         let lyrics = s.spawn(|| lyrics_for(client, &t, w.lyrics_id.as_deref()));
         (
             related.join().unwrap_or_default(),
             versions.join().unwrap_or_default(),
             videos.join().unwrap_or_default(),
-            credits.join().unwrap_or_default(),
-            stats.join().unwrap_or_default(),
+            about.join().unwrap_or_default(),
             lyrics.join().ok().flatten(),
         )
     });
@@ -882,11 +866,10 @@ fn song(client: &Client, id: &str) -> Result<Loaded> {
     if let Some(a) = t.album.as_ref().filter(|a| !a.name.is_empty()) {
         label += &format!(" · {}", a.name);
     }
-    if let Some(y) = stats.published.as_deref().and_then(|d| d.get(..4)) {
+    if let Some(y) = released.as_deref().and_then(|d| d.get(..4)) {
         label += &format!(" · {y}");
     }
-    let mut info: Vec<(String, String)> = stats
-        .published
+    let mut info: Vec<(String, String)> = released
         .as_deref()
         .and_then(long_date)
         .map(|d| ("Released".to_string(), d))
@@ -1172,5 +1155,54 @@ pub fn thumbs(item: &Item) -> &[Thumb] {
         Item::Artist(a) => &a.thumbs,
         Item::Playlist(p) => &p.thumbs,
         Item::Link(_) => &[],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_open_and_copy_on_their_own_service() {
+        let id = |s, t: &str| pasted(s, t).map(|r| (r.kind, r.id));
+        let sp = |t: &str| id(Service::Spotify, t);
+        assert_eq!(
+            sp("https://open.spotify.com/intl-nl/album/4yP0hdKOZPNshxUOjY0cZj?si=x"),
+            Some((
+                PageKind::Album,
+                "spotify:album:4yP0hdKOZPNshxUOjY0cZj".into()
+            ))
+        );
+        assert_eq!(sp("spotify:track:7x9n").unwrap().0, PageKind::Song);
+        assert_eq!(sp("https://open.spotify.com/show/7x9n"), None);
+        assert_eq!(sp("https://music.apple.com/us/album/a/1"), None);
+        let ap = |t: &str| id(Service::Apple, t);
+        assert_eq!(
+            ap("https://music.apple.com/gb/album/in-the-night/1440870150?i=1440870373"),
+            Some((PageKind::Song, "apple:song:1440870373".into()))
+        );
+        assert_eq!(
+            ap("https://music.apple.com/us/playlist/hits/pl.f4d106fed2bd41149aaacabb233eb5eb")
+                .unwrap()
+                .0,
+            PageKind::Playlist
+        );
+        assert_eq!(ap("in the night"), None);
+        // And back again.
+        let t = |v: &str| {
+            link(&Item::Track(Track {
+                video_id: v.into(),
+                ..Default::default()
+            }))
+        };
+        assert_eq!(
+            t("spotify:track:7x9n"),
+            "https://open.spotify.com/track/7x9n"
+        );
+        assert_eq!(t("apple:song:12"), "https://music.apple.com/us/song/12");
+        assert_eq!(
+            t("dQw4w9WgXcQ"),
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ"
+        );
     }
 }

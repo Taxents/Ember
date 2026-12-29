@@ -82,11 +82,8 @@ impl App {
         g.set_can_back(self.at > 0);
         g.set_can_forward(self.at + 1 < self.history.len());
 
-        let library = matches!(
-            r.kind,
-            PageKind::History | PageKind::Liked | PageKind::Albums | PageKind::AllPlaylists
-        );
-        let needs_sign_in = library && !self.client.signed_in();
+        // Signed out there's only the choice of service to see.
+        let needs_sign_in = !self.client.signed_in();
         if r.kind == PageKind::Settings {
             self.settings_opened();
         }
@@ -98,7 +95,7 @@ impl App {
             subtitle: SharedString::new(),
             loading: fetches,
             error: if needs_sign_in {
-                "Sign in to see your library.".into()
+                "Sign in to listen.".into()
             } else {
                 SharedString::new()
             },
@@ -142,7 +139,12 @@ impl App {
                 } else if r.kind == PageKind::Artists {
                     pages::artists(&client, &r, &listens, logging)
                 } else {
-                    pages::load(&client, &r, &hidden)
+                    let heard = if r.kind == PageKind::Search && logging {
+                        search::Heard::of(&listens)
+                    } else {
+                        Default::default()
+                    };
+                    pages::load(&client, &r, &hidden, &heard)
                 };
                 log::info!("page {:?} in {} ms", r.kind, t.elapsed().as_millis());
                 res
@@ -426,7 +428,7 @@ impl App {
                         self.went_offline();
                         "Couldn't load this page. Check your connection."
                     }
-                    _ if signed_out => "YouTube signed you out. Sign in to see this page.",
+                    _ if signed_out => "You've been signed out.",
                     _ => "Couldn't load this page.",
                 }
                 .into();
@@ -584,6 +586,12 @@ impl App {
                 }
                 Block::Shelf(s) => {
                     let mut cards: Vec<Card> = s.items.iter().map(|i| self.card(i)).collect();
+                    // A song and its album look the same side by side: say which is which.
+                    if s.title == search::TOP {
+                        for (c, i) in cards.iter_mut().zip(&s.items) {
+                            c.subtitle = search::labelled(i, &c.subtitle).into();
+                        }
+                    }
                     place_cards(&mut cards);
                     let row = TrackRow {
                         title: s.title.into(),
@@ -804,6 +812,11 @@ impl App {
         let Some(item) = self.card_item(row, i).cloned() else {
             return;
         };
+        self.open_item(item);
+    }
+
+    /// Plays a song or video, or opens the page of anything else.
+    pub(crate) fn open_item(&mut self, item: Item) {
         let route = |kind, id: &str, title: &str| Route {
             kind,
             id: id.into(),
@@ -903,8 +916,8 @@ impl App {
             c.logo_pending = false;
         }
         if wide {
-            if let Some(t) = thumbs.iter().max_by_key(|t| t.width)
-                && let Some(img) = self.images.get_wide(&t.url, image_loaded)
+            if let Some(url) = images::wide_url(&thumbs)
+                && let Some(img) = self.images.get_wide(&url, image_loaded)
             {
                 c.banner = img;
             }
@@ -1008,7 +1021,8 @@ impl App {
     /// A row showing `id` came into view: its stats are asked for once the list has been still
     /// for 300 ms, the rows seen last first.
     pub(crate) fn want_stats(&mut self, id: String) {
-        if self.plays_asked.contains(&id) {
+        // Only YouTube says.
+        if Service::of(&id) != Service::YouTube || self.plays_asked.contains(&id) {
             return;
         }
         self.stats_queue.retain(|q| *q != id);
@@ -1183,7 +1197,16 @@ impl App {
 
     pub(crate) fn image_arrived(&mut self, url: String, img: Image) {
         self.images.insert(&url, img.clone());
-        if self.minimized || img.size().width == 0 {
+        if self.minimized {
+            return;
+        }
+        self.px(1.0);
+        let (scale, changed) = self.art_scale.get();
+        if changed {
+            self.art_scale.set((scale, false));
+            self.reload_art();
+        }
+        if img.size().width == 0 {
             return;
         }
         self.index_art();
@@ -1204,6 +1227,7 @@ impl App {
                 }
             }
         }
+        self.import_art_arrived(&url, &img);
         let q_px = self.px(QUEUE_ART);
         for (i, id) in self.queue_ids.iter().skip(self.queue_from).enumerate() {
             if let Some(t) = self.known.get(id)
@@ -1236,8 +1260,10 @@ impl App {
         if let Some(h) = &self.header {
             let mut c = g.get_collection();
             let (cover, banner) = if h.wide {
-                let wide = h.thumbs.iter().max_by_key(|t| t.width);
-                (None, wide.map(|t| images::wide_key(&t.url)))
+                (
+                    None,
+                    images::wide_url(&h.thumbs).map(|u| images::wide_key(&u)),
+                )
             } else {
                 (
                     images::url_for(&h.thumbs, self.px(HEADER_ART)),

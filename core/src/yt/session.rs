@@ -106,7 +106,7 @@ impl Session {
     }
 }
 
-mod dpapi {
+pub(crate) mod dpapi {
     use crate::{Error, Result};
     use windows::Win32::Foundation::{HLOCAL, LocalFree};
     use windows::Win32::Security::Cryptography::{

@@ -5,7 +5,7 @@
 //! plain text from either. Line-timed lyrics get estimated word timing so every synced line can
 //! fill as it's sung. Results are cached on disk, one file per video.
 
-use crate::yt::Client;
+use crate::service::{Client, Service};
 use crate::{Error, Result, net, paths};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -138,15 +138,25 @@ fn fetch(client: &Client, q: &Query) -> (Option<Lyrics>, bool) {
         *sure = false;
     };
     let mut plain = None;
-    if q.third_party {
+    let service = Service::of(q.video_id);
+    // Unison goes by YouTube's ids.
+    if q.third_party && service == Service::YouTube {
         match unison(q) {
             Ok(Some(l)) if l.synced() => return (Some(estimated(l)), sure),
             Ok(l) => plain = plain.or(l),
             Err(e) => failed(&mut sure, "unison", e),
         }
     }
+    if service != Service::YouTube {
+        match client.own_lyrics(q.video_id) {
+            Ok(Some(l)) if l.synced() => return (Some(estimated(l)), sure),
+            Ok(l) => plain = plain.or(l),
+            Err(e) => failed(&mut sure, service.name(), e),
+        }
+    }
     let lyrics_id = match q.lyrics_id {
         Some(id) => Some(id.to_string()),
+        None if service != Service::YouTube => None,
         None => match client.watch_next(Some(q.video_id), None, None) {
             Ok(w) => w.lyrics_id,
             Err(e) => {

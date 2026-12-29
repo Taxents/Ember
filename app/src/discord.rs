@@ -38,7 +38,7 @@ pub struct Now {
     pub album: String,
     /// The cover, as an https URL Discord can fetch.
     pub art: Option<String>,
-    /// The song on YouTube Music.
+    /// The song on its service's site.
     pub link: Option<String>,
     pub playing: bool,
     pub position_ms: u64,
@@ -109,7 +109,15 @@ impl Activity {
             }
         }
         if let Some(url) = &self.button {
-            a["buttons"] = json!([{ "label": "Listen on YouTube Music", "url": url }]);
+            let site = if url.contains("spotify.com") {
+                Service::Spotify
+            } else if url.contains("apple.com") {
+                Service::Apple
+            } else {
+                Service::YouTube
+            };
+            let label = format!("Listen on {}", site.name());
+            a["buttons"] = json!([{ "label": label, "url": url }]);
         }
         a
     }
@@ -276,6 +284,7 @@ impl App {
             art: t
                 .filter(|_| !station)
                 .and_then(|t| images::url_for(&t.thumbs, 512))
+                .map(|u| images::address(&u).to_string())
                 .and_then(|u| images::fetchable(&u)),
             link: t
                 .filter(|_| !station)

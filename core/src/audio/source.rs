@@ -49,7 +49,7 @@ pub fn open(info: &StreamInfo, stream: HttpStream) -> Result<Box<dyn Source>> {
 }
 
 /// Appends `frames` frames of `ch`-channel audio as stereo, scaled by `gain`.
-pub(crate) fn push_stereo(out: &mut Vec<f32>, src: &[f32], ch: usize, gain: f32) {
+pub fn push_stereo(out: &mut Vec<f32>, src: &[f32], ch: usize, gain: f32) {
     if ch == 2 {
         if gain == 1.0 {
             out.extend_from_slice(src);

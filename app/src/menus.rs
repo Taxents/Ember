@@ -20,6 +20,7 @@ impl App {
             danger,
         };
         let divider = || entry("-", "", "", false);
+        let can = self.client.service().can();
         let (target, items) = match what {
             "track" => {
                 let Some(i) = self.track_at(row) else {
@@ -35,7 +36,9 @@ impl App {
                 items.extend(song_entries(t));
                 items.push(divider());
                 items.push(like_entry(self.liked(t)));
-                items.push(entry("dislike", "Don't recommend this song", "hide", false));
+                if can.dislike {
+                    items.push(entry("dislike", "Don't recommend this song", "hide", false));
+                }
                 items.push(divider());
                 items.push(entry("song", "Go to song", "song", false));
                 let on_album = self.header.as_ref().is_some_and(|h| h.album);
@@ -92,7 +95,9 @@ impl App {
                 }
                 if let Item::Track(t) = item {
                     items.push(like_entry(self.liked(t)));
-                    items.push(entry("dislike", "Don't recommend this song", "hide", false));
+                    if can.dislike {
+                        items.push(entry("dislike", "Don't recommend this song", "hide", false));
+                    }
                 }
                 if pages::not_interested(item).is_some() {
                     items.push(entry("hide", "Hide this suggestion", "hide", false));
@@ -139,7 +144,9 @@ impl App {
                 }
                 items.push(divider());
                 items.push(like_entry(liked));
-                items.push(entry("dislike", "Don't recommend this song", "hide", false));
+                if can.dislike {
+                    items.push(entry("dislike", "Don't recommend this song", "hide", false));
+                }
                 items.push(divider());
                 if let Some(t) = song {
                     items.push(entry("song", "Go to song", "song", false));
@@ -161,7 +168,8 @@ impl App {
             }
             "playlist" => {
                 let mut items = vec![entry("open", "Open", "grid", false)];
-                let mine = self.playlists.iter().any(|p| p.id == id && self.mine(p));
+                let mine =
+                    can.edit_playlists && self.playlists.iter().any(|p| p.id == id && self.mine(p));
                 if mine {
                     items.push(entry("rename", "Rename", "edit", false));
                 }
@@ -494,6 +502,13 @@ impl App {
     /// A click on an artist name: on a page row, the banner (-1) or the now-playing bar (-2).
     /// One artist opens their page; several open a small menu to pick from.
     pub(crate) fn open_artist(&mut self, row: i32, at: slint::LogicalPosition) {
+        let song = match row {
+            -1 => None,
+            -2 => self.player.current().map(str::to_string),
+            r => self
+                .track_at(r.max(0) as usize)
+                .map(|i| self.page_tracks[i].video_id.clone()),
+        };
         let artists = match row {
             -1 => self.header.as_ref().map(|h| h.artists.clone()),
             -2 => self
@@ -506,6 +521,28 @@ impl App {
                 .map(|i| self.page_tracks[i].artists.clone()),
         };
         let artists = linked(&artists.unwrap_or_default());
+        if let Some(id) = song.filter(|id| {
+            artists.is_empty() && Service::of(id) != Service::YouTube && !radio::is_station(id)
+        }) {
+            // Named without links (songs in a library are): the song itself has them.
+            let client = self.client.clone();
+            let generation = self.generation;
+            return workers::run_urgent(
+                move || client.watch_next(Some(&id), None, None),
+                move |r| {
+                    let artists = r.ok().and_then(|w| Some(w.tracks.first()?.artists.clone()));
+                    with(|a| {
+                        if a.generation == generation {
+                            a.pick_artist(linked(&artists.unwrap_or_default()), at);
+                        }
+                    });
+                },
+            );
+        }
+        self.pick_artist(artists, at);
+    }
+
+    fn pick_artist(&mut self, artists: Vec<Named>, at: slint::LogicalPosition) {
         match artists.as_slice() {
             [] => {}
             [a] => {

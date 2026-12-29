@@ -8,14 +8,17 @@
 //! Synced mode (Listen Along): every start waits at a gate in the ring (see `output`) until an
 //! instant shared by everyone listening. A start nobody has timed yet is held, announced with
 //! [`Event::Cueing`] and, once enough is decoded, [`Event::Cued`]; [`Engine::start_at`] then
-//! says when. Nothing is corrected while a song plays.
+//! says when. A listener that drifts from the host while a song plays is brought back by
+//! [`Engine::nudge`] (see `follow` and `slip`); the host's own audio is never touched.
 
 use super::clock;
+use super::follow;
 use super::output::{self, Format, HOLD, Output, Shared, SharedConsumer};
 use super::resample::Resampler;
 use super::source::{self, Source};
 use super::stream::{Cancel, HttpStream};
 use crate::audio::eq::EqSettings;
+use crate::service::{Service, Songs};
 use crate::yt::Resolver;
 use crate::{Error, Result};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
@@ -142,6 +145,12 @@ enum Cmd {
         when: Instant,
     },
     Synced(bool),
+    /// Synced mode: `id` goes on from `ms`, heard at `when`.
+    Realign {
+        id: String,
+        ms: u64,
+        when: Instant,
+    },
     SetNext(Option<String>),
     Pause,
     Resume,
@@ -175,9 +184,10 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new(resolver: Arc<Resolver>) -> Result<Self> {
+    /// `songs` opens what isn't YouTube's or a station's.
+    pub fn new(resolver: Arc<Resolver>, songs: Arc<dyn Songs>) -> Result<Self> {
         Self::with_loader(
-            Arc::new(move |id, cancel, events| load(&resolver, id, cancel, events)),
+            Arc::new(move |id, cancel, events| load(&resolver, &*songs, id, cancel, events)),
             false,
         )
     }
@@ -280,6 +290,25 @@ impl Engine {
             paused: self.shared.paused.load(Ordering::Relaxed),
             held,
         })
+    }
+    /// Moves what is heard `ms` forward in the song (negative: back) without a click. The most
+    /// it goes forward at once is [`follow::JUMP_MS`].
+    pub fn nudge(&self, ms: f64) {
+        let rate = lock(&self.timeline).rate as f64;
+        self.shared
+            .ask_move((ms.min(follow::JUMP_MS) * rate / 1000.0).round() as i64);
+    }
+    /// A [`Engine::nudge`] is under way.
+    pub fn nudging(&self) -> bool {
+        self.shared.moving()
+    }
+    /// The song playing goes on from `ms`, heard at `when`, after silence until then.
+    pub fn realign(&self, id: &str, ms: u64, when: Instant) {
+        let _ = self.cmd.send(Cmd::Realign {
+            id: id.into(),
+            ms,
+            when,
+        });
     }
     /// How late the last synced start was heard (0: on time).
     pub fn start_late(&self) -> Duration {
@@ -734,6 +763,23 @@ impl Worker {
                 }
                 self.next_when = None;
             }
+            Cmd::Realign { id, ms, when } => {
+                // Only the song both decoded and heard: near its end the next start is close
+                // enough to wait for.
+                let played = self.shared.played.load(Ordering::Relaxed);
+                let audible = lock(&self.timeline).audible(played).map(|m| m.id.clone());
+                if self.synced
+                    && self.play_load.is_none()
+                    && self.shared.gate().is_none()
+                    && audible.as_ref() == Some(&id)
+                    && self
+                        .cur
+                        .as_ref()
+                        .is_some_and(|t| t.id == id && !t.src.live())
+                {
+                    self.seek_audible(audible, ms, Some(when));
+                }
+            }
             Cmd::SetNext(id) => self.set_next(id),
             Cmd::Pause => {
                 self.shared.paused.store(true, Ordering::Relaxed);
@@ -835,10 +881,11 @@ impl Worker {
         {
             return;
         }
-        self.seek_audible(audible, ms);
+        self.seek_audible(audible, ms, None);
     }
 
-    fn seek_audible(&mut self, audible: Option<String>, ms: u64) {
+    /// `when` (synced mode): when the new place is heard (`None`: held).
+    fn seek_audible(&mut self, audible: Option<String>, ms: u64, when: Option<Instant>) {
         // The audible track may be the previous one if the decoder already moved on.
         if audible.is_some() && self.prev.as_ref().map(|t| &t.id) == audible.as_ref() {
             let mut back = self.cur.take();
@@ -857,7 +904,7 @@ impl Worker {
                 let id = t.id.clone();
                 let at = self.start(t, offset, false);
                 if self.synced {
-                    self.gate(at, id, ms, None);
+                    self.gate(at, id, ms, when);
                 }
             }
             Err(e) => self.fail(t.id, e),
@@ -1319,7 +1366,7 @@ impl Worker {
                 }
             }
             if let Some((id, ms)) = resume {
-                self.seek_audible(Some(id), ms);
+                self.seek_audible(Some(id), ms, None);
             }
         }
         let paused = self.shared.paused.load(Ordering::Relaxed);
@@ -1371,6 +1418,7 @@ fn same_file(itag: u32, len: Option<u64>, fresh: &crate::yt::StreamInfo) -> Resu
 /// Resolve, open the stream and parse headers: everything up to the first decodable packet.
 fn load(
     resolver: &Arc<Resolver>,
+    songs: &dyn Songs,
     id: &str,
     cancel: &Cancel,
     events: Sender<Event>,
@@ -1392,6 +1440,11 @@ fn load(
             duration_ms: None,
             src: Box::new(src),
         });
+    }
+    if Service::of(id) != Service::YouTube {
+        let (src, duration_ms) = songs.open(id, cancel)?;
+        log::info!("{id}: ready in {} ms", t0.elapsed().as_millis());
+        return Ok(Loaded { duration_ms, src });
     }
     let info = resolver.resolve(id)?;
     let t_resolve = t0.elapsed();
@@ -2093,6 +2146,49 @@ mod tests {
         r.play_out(2500);
         assert_eq!(r.events(), ["started a", "finished"]);
         assert_eq!(r.position(), None);
+    }
+
+    #[test]
+    fn a_realign_goes_on_at_the_time_given_and_leaves_the_next_song_timed() {
+        let mut r = Rig::new();
+        r.track("a", |s| s.frames = 60 * RATE);
+        r.cmd(Cmd::Synced(true));
+        let t = Instant::now();
+        r.cmd(Cmd::Cue {
+            id: "a".into(),
+            ms: 0,
+            when: Some(t),
+        });
+        r.w.shared.clear_gate();
+        r.play_out(100);
+        r.cmd(Cmd::SetNext(Some("b".into())));
+        r.cmd(Cmd::NextAt {
+            id: "b".into(),
+            when: t + Duration::from_secs(60),
+        });
+        r.events();
+        let when = t + Duration::from_millis(400);
+        // Another song than the one playing: nothing happens.
+        r.cmd(Cmd::Realign {
+            id: "b".into(),
+            ms: 5000,
+            when,
+        });
+        assert_eq!(r.w.shared.gate(), None);
+        r.cmd(Cmd::Realign {
+            id: "a".into(),
+            ms: 5000,
+            when,
+        });
+        assert!(r.w.shared.gate().is_some());
+        assert_eq!(
+            r.w.shared.gate_when.load(Ordering::SeqCst),
+            clock::ns_of(when)
+        );
+        assert_eq!(r.position().map(|p| p.ms), Some(5000));
+        assert!(r.w.next_when.is_some());
+        // Nobody is asked to prepare anything.
+        assert!(r.events().is_empty());
     }
 
     #[test]

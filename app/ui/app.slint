@@ -6,16 +6,17 @@ import "fonts/Inter-SemiBold.ttf";
 import "fonts/Inter-Bold.ttf";
 import "fonts/Inter-ExtraBold.ttf";
 import { ListView, Palette } from "std-widgets.slint";
-import { Theme, Icon, IconButton, PillButton, Art, ScrollBar, EmptyState } from "widgets.slint";
-import { PageKind, RowKind, LyricLine, InfoLine, Card, SidebarPlaylist, TrackRow, MenuEntry, Collection, NowPlaying, PageState, Ui } from "types.slint";
+import { Theme, Icon, IconButton, PillButton, Art, ScrollBar, EmptyState, Switch, Segmented, Chip } from "widgets.slint";
+import { PageKind, RowKind, LyricLine, InfoLine, Card, SidebarPlaylist, TrackRow, MenuEntry, Collection, NowPlaying, PageState, Suggestion, ImportRow, Fmt, Ui } from "types.slint";
 import { NowPlayingBar } from "player.slint";
 import { LyricRow, PageView } from "pages/page.slint";
 import { SettingsPage } from "pages/settings.slint";
 import { StatusPage } from "pages/status.slint";
-import { Stage } from "stage.slint";
+import { Stage, Room } from "stage.slint";
+import { Welcome } from "welcome.slint";
 
 export { Theme }
-export { PageKind, RowKind, LyricLine, InfoLine, Card, SidebarPlaylist, TrackRow, MenuEntry, Collection, NowPlaying, PageState, Ui }
+export { PageKind, RowKind, LyricLine, InfoLine, Card, SidebarPlaylist, TrackRow, MenuEntry, Collection, NowPlaying, PageState, Suggestion, Ui }
 export { StageWord, StageSyl, StageLine, StageLook, StageLight } from "types.slint";
 
 // ---- sidebar --------------------------------------------------------------------------------
@@ -43,7 +44,7 @@ component SideRow inherits Rectangle {
     property <bool> dragged;
     height: 30px;
     border-radius: 6px;
-    background: selected ? Theme.smoke : ta.has-hover ? Theme.smoke.with-alpha(0.45) : transparent;
+    background: selected ? Theme.fill-hover : ta.has-hover ? Theme.hover : transparent;
     opacity: root.dragging ? 0.5 : 1;
     accessible-role: list-item;
     accessible-label: root.label;
@@ -188,12 +189,14 @@ component SearchField inherits Rectangle {
     callback accepted(string);
     callback cancelled();
     out property <bool> has-focus: input.has-focus;
+    // A new search replaces the last one.
     public function focus-input() {
         input.focus();
+        input.select-all();
     }
     height: 30px;
     border-radius: 8px;
-    background: input.has-focus ? Theme.smoke : Theme.smoke.with-alpha(0.6);
+    background: input.has-focus ? #00000066 : Theme.fill;
     border-width: input.has-focus ? 1px : 0;
     border-color: Theme.amber.with-alpha(0.6);
     TouchArea {
@@ -217,15 +220,30 @@ component SearchField inherits Rectangle {
     if !root.collapsed && input.text == "": Text {
         x: 32px;
         text: "Search";
-        color: Theme.dim;
+        color: Theme.beige;
         font-size: 13px;
         vertical-alignment: center;
     }
-    // Esc leaves the field, back to the shortcuts.
+    // Esc leaves the field, back to the shortcuts. The arrow keys go through the suggestions.
     FocusScope {
         x: 32px;
         width: parent.width - 40px;
         focus-on-click: false;
+        capture-key-pressed(e) => {
+            if (e.modifiers.control || Ui.suggestions.length == 0) {
+                return reject;
+            }
+            if (e.text == Key.DownArrow) {
+                Ui.suggest-at = Ui.suggest-open ? min(Ui.suggest-at + 1, Ui.suggestions.length - 1) : -1;
+                Ui.suggest-open = true;
+                return accept;
+            }
+            if (e.text == Key.UpArrow) {
+                Ui.suggest-at = max(Ui.suggest-at - 1, -1);
+                return accept;
+            }
+            reject
+        }
         key-pressed(e) => {
             if (e.text == Key.Escape) {
                 root.cancelled();
@@ -241,9 +259,107 @@ component SearchField inherits Rectangle {
             font-size: 13px;
             vertical-alignment: center;
             single-line: true;
+            text <=> Ui.search-text;
+            edited => {
+                Ui.search-typed(self.text);
+                Ui.suggest-open = true;
+            }
+            changed has-focus => {
+                if (self.has-focus) {
+                    Ui.search-typed(self.text);
+                }
+                Ui.suggest-open = self.has-focus;
+            }
             accepted => {
-                if (self.text != "") {
+                if (Ui.suggest-open && Ui.suggest-at >= 0) {
+                    Ui.suggestion-picked(Ui.suggest-at);
+                    root.cancelled();
+                } else if (self.text != "") {
                     root.accepted(self.text);
+                }
+            }
+        }
+    }
+}
+
+// What the search field suggests, over the page beside the sidebar.
+component Suggestions inherits Rectangle {
+    // Comes up quickly rather than popping in.
+    property <float> up;
+    init => {
+        self.up = 1;
+    }
+    opacity: root.up;
+    animate up { duration: Ui.reduced-motion ? 0ms : 130ms; easing: ease-out; }
+    callback picked();
+    width: 340px;
+    height: list.preferred-height;
+    border-radius: 10px;
+    background: Theme.float;
+    border-width: 1px;
+    border-color: Theme.line;
+    drop-shadow-blur: 24px;
+    drop-shadow-color: #000000a0;
+    TouchArea { }
+    list := VerticalLayout {
+        padding: 6px;
+        for s[i] in Ui.suggestions: row := Rectangle {
+            property <bool> at: Ui.suggest-at == i;
+            height: 34px;
+            border-radius: 6px;
+            background: self.at || ta.has-hover ? Theme.fill : transparent;
+            accessible-role: list-item;
+            accessible-label: s.subtitle == "" ? s.title : s.title + ", " + s.subtitle;
+            accessible-item-selected: self.at;
+            accessible-action-default => {
+                Ui.suggestion-picked(i);
+            }
+            ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    Ui.suggestion-picked(i);
+                    root.picked();
+                }
+            }
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 4px;
+                spacing: 10px;
+                Rectangle {
+                    width: 15px;
+                    Icon {
+                        name: s.icon;
+                        width: 15px;
+                        height: 15px;
+                        color: Theme.beige;
+                    }
+                }
+                Text {
+                    horizontal-stretch: s.subtitle == "" ? 1 : 0;
+                    max-width: s.subtitle == "" ? 10000px : 200px;
+                    text: s.title;
+                    color: Theme.ivory;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if s.subtitle != "": Text {
+                    horizontal-stretch: 1;
+                    text: s.subtitle;
+                    color: Theme.beige;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if s.removable: IconButton {
+                    y: (parent.height - self.height) / 2;
+                    icon: "close";
+                    size: 26px;
+                    icon-size: 11px;
+                    tooltip: "Remove";
+                    clicked => {
+                        Ui.suggestion-removed(i);
+                    }
                 }
             }
         }
@@ -260,11 +376,11 @@ component Sidebar inherits Rectangle {
     public function focus-search() {
         search.focus-input();
     }
-    background: Theme.sidebar;
+    background: Theme.glass;
     Rectangle {
         x: parent.width - 1px;
         width: 1px;
-        background: Theme.smoke;
+        background: Theme.line;
     }
 
     VerticalLayout {
@@ -312,7 +428,7 @@ component Sidebar inherits Rectangle {
             }
         }
 
-        SideRow {
+        if Ui.can-explore: SideRow {
             icon: "explore";
             label: "Explore";
             collapsed: root.collapsed;
@@ -393,11 +509,11 @@ component Sidebar inherits Rectangle {
                 }
                 if root.playlists-open || root.collapsed: SideRow {
                     icon: "heart";
-                    label: "Liked songs";
+                    label: Ui.service == 2 ? "Favourite Songs" : "Liked songs";
                     collapsed: root.collapsed;
                     selected: Ui.page.kind == PageKind.liked;
                     clicked => {
-                        Ui.navigate(PageKind.liked, "LM", "Liked songs");
+                        Ui.navigate(PageKind.liked, "LM", self.label);
                     }
                 }
                 if (root.playlists-open || root.collapsed) && !(Ui.naming-playlist && !root.collapsed): SideRow {
@@ -406,6 +522,17 @@ component Sidebar inherits Rectangle {
                     collapsed: root.collapsed;
                     clicked => {
                         Ui.new-playlist();
+                    }
+                    if !root.collapsed: IconButton {
+                        x: parent.width - self.width - 2px;
+                        y: 1px;
+                        size: 28px;
+                        icon-size: 15px;
+                        icon: "download";
+                        tooltip: "Import a playlist";
+                        clicked => {
+                            Ui.import-show();
+                        }
                     }
                 }
                 // Naming a new playlist, right where it'll appear: Enter makes it, Escape doesn't.
@@ -591,20 +718,19 @@ component Sidebar inherits Rectangle {
             }
         }
 
-        SideRow {
+        // The account, and Settings beside it (above it, collapsed).
+        Rectangle {
+            height: 1px;
+            background: Theme.line;
+        }
+        if root.collapsed: gear-row := SideRow {
             icon: "settings";
             label: "Settings";
-            collapsed: root.collapsed;
+            collapsed: true;
             selected: Ui.page.kind == PageKind.settings;
             clicked => {
                 Ui.navigate(PageKind.settings, "", "Settings");
             }
-        }
-
-        // Account
-        Rectangle {
-            height: 1px;
-            background: Theme.smoke;
         }
 
         Rectangle {
@@ -612,18 +738,17 @@ component Sidebar inherits Rectangle {
             border-radius: 8px;
             background: acct.has-hover ? Theme.hover : transparent;
             acct := TouchArea {
+                x: 0;
+                width: parent.width - (root.collapsed ? 0px : 40px);
                 mouse-cursor: pointer;
                 clicked => {
-                    if (Ui.signed-in) {
-                        menu.show();
-                    } else if (!Ui.signing-in) {
-                        Ui.sign-in();
-                    }
+                    menu.show();
                 }
             }
 
             HorizontalLayout {
                 padding-left: 6px;
+                padding-right: root.collapsed ? 0px : 42px;
                 spacing: 10px;
                 Rectangle {
                     width: 28px;
@@ -650,12 +775,22 @@ component Sidebar inherits Rectangle {
                 }
 
                 if !root.collapsed: Text {
-                    text: Ui.signed-in ? Ui.account-name : Ui.signing-in ? "Signing in…" : "Sign in";
-                    color: Ui.signed-in ? Theme.ivory : Theme.amber;
+                    text: Ui.account-name != "" ? Ui.account-name : Ui.service-name;
+                    color: Theme.ivory;
                     font-size: 13px;
                     font-weight: 550;
                     vertical-alignment: center;
                     overflow: elide;
+                }
+            }
+
+            if !root.collapsed: IconButton {
+                x: parent.width - self.width - 4px;
+                icon: "settings";
+                tooltip: "Settings (Ctrl+,)";
+                active: Ui.page.kind == PageKind.settings;
+                clicked => {
+                    Ui.navigate(PageKind.settings, "", "Settings");
                 }
             }
 
@@ -666,9 +801,9 @@ component Sidebar inherits Rectangle {
                 height: 40px;
                 Rectangle {
                     border-radius: 8px;
-                    background: Theme.panel;
+                    background: Theme.float;
                     border-width: 1px;
-                    border-color: Theme.smoke;
+                    border-color: Theme.line;
                     drop-shadow-blur: 16px;
                     drop-shadow-color: #00000080;
                     so := TouchArea {
@@ -739,6 +874,12 @@ component LyricsPanel inherits Rectangle {
                         root.reached(self.y);
                     }
                 }
+                // Its real place, once the lines are laid out.
+                changed y => {
+                    if (self.sung && !self.line.background) || self.waiting {
+                        root.reached(self.y);
+                    }
+                }
                 changed sung => {
                     if self.sung && !self.line.background {
                         root.reached(self.y);
@@ -767,7 +908,20 @@ component LyricsPanel inherits Rectangle {
 }
 
 component TopBar inherits Rectangle {
+    // Scrolled past the page's own title, its name (and Play) take over up here.
+    in property <bool> scrolled;
+    in property <string> title;
+    in property <bool> playable;
     height: 52px;
+    Rectangle {
+        y: 0;
+        height: 84px;
+        background: @linear-gradient(180deg, #100A07FA 0%, #100A07F5 60%, #100A0700 100%);
+        opacity: root.scrolled ? 1 : 0;
+        animate opacity { duration: 180ms; easing: ease-out; }
+    }
+    // Keeps presses off the page under the header.
+    if root.scrolled: TouchArea { }
     HorizontalLayout {
         padding-left: 24px;
         padding-right: 16px;
@@ -796,6 +950,46 @@ component TopBar inherits Rectangle {
                 clicked => {
                     Ui.forward();
                 }
+            }
+        }
+
+        if root.scrolled: Rectangle {
+            width: min(name.preferred-width, root.width - 260px) + (root.playable ? 50px : 12px);
+            if root.playable: play := Rectangle {
+                x: 10px;
+                y: (parent.height - self.height) / 2;
+                width: 28px;
+                height: 28px;
+                border-radius: 14px;
+                background: play-ta.has-hover ? Theme.amber.brighter(0.08) : Theme.amber;
+                accessible-role: button;
+                accessible-label: "Play " + root.title;
+                accessible-action-default => {
+                    Ui.play-tracks(-2);
+                }
+                Icon {
+                    x: 8.5px;
+                    name: "play";
+                    width: 12px;
+                    height: 12px;
+                    color: Theme.carbon;
+                }
+                play-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        Ui.play-tracks(-2);
+                    }
+                }
+            }
+            name := Text {
+                x: root.playable ? 50px : 12px;
+                width: parent.width - self.x;
+                text: root.title;
+                color: Theme.ivory;
+                font-size: 15px;
+                font-weight: 700;
+                vertical-alignment: center;
+                overflow: elide;
             }
         }
 
@@ -949,42 +1143,23 @@ component QueueRow inherits Rectangle {
 
 component RightPanel inherits Rectangle {
     property <int> drop-target: -1;
-    background: Theme.panel;
+    background: Theme.glass;
     Rectangle {
         x: 0;
         width: 1px;
-        background: Theme.smoke;
+        background: Theme.line;
     }
 
     VerticalLayout {
         padding: 12px;
         spacing: 10px;
-        // Segmented switch: Lyrics · Queue
-        Rectangle {
-            height: 30px;
-            border-radius: 8px;
-            background: Theme.smoke.with-alpha(0.6);
-            HorizontalLayout {
-                padding: 2px;
-                for label[i] in ["Lyrics", "Queue"]: Rectangle {
-                    border-radius: 6px;
-                    background: Ui.panel-tab == i ? Theme.smoke : transparent;
-                    TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => {
-                            Ui.panel-tab = i;
-                            Ui.panel-changed();
-                        }
-                    }
-
-                    Text {
-                        text: label;
-                        color: i == 0 && Ui.lyrics-missing ? Theme.dim
-                            : Ui.panel-tab == i ? Theme.ivory : Theme.beige;
-                        font-size: 12px;
-                        font-weight: 600;
-                    }
-                }
+        Segmented {
+            labels: ["Lyrics", "Queue"];
+            at: Ui.panel-tab;
+            dimmed: Ui.lyrics-missing ? 0 : -1;
+            picked(i) => {
+                Ui.panel-tab = i;
+                Ui.panel-changed();
             }
         }
 
@@ -1043,23 +1218,12 @@ component RightPanel inherits Rectangle {
                 content-width: chips.preferred-width;
                 chips := HorizontalLayout {
                     spacing: 6px;
-                    for label[i] in Ui.autoplay-chips: Rectangle {
-                        width: chip-text.preferred-width + 24px;
-                        height: 30px;
-                        border-radius: 15px;
-                        background: Ui.autoplay-picked == i ? Theme.ivory
-                            : chip-ta.has-hover ? #F1E5D224 : #F1E5D214;
-                        chip-text := Text {
-                            text: label;
-                            color: Ui.autoplay-picked == i ? Theme.carbon : Theme.ivory;
-                            font-size: 12px;
-                            font-weight: 600;
-                        }
-                        chip-ta := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => {
-                                Ui.autoplay-chip(i);
-                            }
+                    for label[i] in Ui.autoplay-chips: Chip {
+                        size: 28px;
+                        text: label;
+                        picked: Ui.autoplay-picked == i;
+                        clicked => {
+                            Ui.autoplay-chip(i);
                         }
                     }
                 }
@@ -1102,12 +1266,19 @@ component RightPanel inherits Rectangle {
 
 // The app's own right-click menu, in the theme, drawn over everything.
 component ContextMenu inherits Rectangle {
+    // Comes up quickly rather than popping in.
+    property <float> up;
+    init => {
+        self.up = 1;
+    }
+    opacity: root.up;
+    animate up { duration: Ui.reduced-motion ? 0ms : 130ms; easing: ease-out; }
     width: 228px;
     height: items.preferred-height;
     border-radius: 10px;
-    background: #1A1311F5;
+    background: Theme.float;
     border-width: 1px;
-    border-color: Theme.smoke;
+    border-color: Theme.line;
     drop-shadow-blur: 24px;
     drop-shadow-offset-y: 6px;
     drop-shadow-color: #000000A0;
@@ -1117,13 +1288,15 @@ component ContextMenu inherits Rectangle {
         for e in Ui.menu-items: Rectangle {
             height: e.id == "-" ? 9px : 32px;
             if e.id == "-": Rectangle {
+                x: 10px;
                 y: 4px;
+                width: parent.width - 20px;
                 height: 1px;
-                background: Theme.smoke;
+                background: Theme.line;
             }
             if e.id != "-": Rectangle {
                 border-radius: 6px;
-                background: item-ta.has-hover ? Theme.smoke : transparent;
+                background: item-ta.has-hover ? Theme.fill : transparent;
                 item-ta := TouchArea {
                     clicked => {
                         Ui.menu-open = false;
@@ -1141,7 +1314,7 @@ component ContextMenu inherits Rectangle {
                             name: e.icon;
                             width: 16px;
                             height: 16px;
-                            color: e.danger ? #E8806A : Theme.amber;
+                            color: e.danger ? #E8806A : item-ta.has-hover ? Theme.ivory : Theme.beige;
                         }
                     }
 
@@ -1193,7 +1366,7 @@ component EqBand inherits Rectangle {
         border-radius: 7px;
         background: Theme.ivory;
         drop-shadow-blur: 6px;
-        drop-shadow-color: #E9A15F80;
+        drop-shadow-color: Theme.amber.with-alpha(0.5);
     }
 
     Text {
@@ -1226,12 +1399,19 @@ component EqBand inherits Rectangle {
 }
 
 component EqPanel inherits Rectangle {
+    // Comes up quickly rather than popping in.
+    property <float> up;
+    init => {
+        self.up = 1;
+    }
+    opacity: root.up;
+    animate up { duration: Ui.reduced-motion ? 0ms : 130ms; easing: ease-out; }
     width: 420px;
     height: 290px;
     border-radius: 12px;
-    background: Theme.panel;
+    background: Theme.float;
     border-width: 1px;
-    border-color: Theme.smoke;
+    border-color: Theme.line;
     drop-shadow-blur: 30px;
     drop-shadow-color: #000000a0;
     TouchArea { } // keeps clicks inside from closing the panel
@@ -1251,25 +1431,12 @@ component EqPanel inherits Rectangle {
 
             Rectangle { }
 
-            // On/off switch
-            Rectangle {
-                width: 38px;
-                height: 22px;
-                y: 2px;
-                border-radius: 11px;
-                background: Ui.eq-enabled ? Theme.amber : Theme.smoke;
-                Rectangle {
-                    x: Ui.eq-enabled ? parent.width - 20px : 2px;
-                    width: 18px;
-                    height: 18px;
-                    border-radius: 9px;
-                    background: Ui.eq-enabled ? Theme.carbon : Theme.beige;
-                    animate x { duration: 150ms; }
-                }
-
-                TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => {
+            VerticalLayout {
+                alignment: center;
+                Switch {
+                    label: "Equalizer";
+                    on: Ui.eq-enabled;
+                    toggled => {
                         Ui.eq-toggle();
                     }
                 }
@@ -1278,22 +1445,12 @@ component EqPanel inherits Rectangle {
 
         HorizontalLayout {
             spacing: 6px;
-            for p in ["Flat", "Bass", "Vocal", "Treble"]: Rectangle {
-                height: 24px;
-                border-radius: 12px;
-                width: t.preferred-width + 20px;
-                background: Ui.eq-preset == p ? Theme.oxide : pt.has-hover ? Theme.smoke : Theme.smoke.with-alpha(0.5);
-                pt := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => {
-                        Ui.eq-choose(p);
-                    }
-                }
-
-                t := Text {
-                    text: p;
-                    color: Theme.ivory;
-                    font-size: 12px;
+            for p in ["Flat", "Bass", "Vocal", "Treble"]: Chip {
+                size: 28px;
+                text: p;
+                picked: Ui.eq-preset == p;
+                clicked => {
+                    Ui.eq-choose(p);
                 }
             }
             Rectangle { }
@@ -1328,7 +1485,7 @@ component TogetherField inherits Rectangle {
     }
     height: 32px;
     border-radius: 8px;
-    background: input.has-focus ? Theme.smoke : Theme.smoke.with-alpha(0.6);
+    background: input.has-focus ? #00000066 : Theme.fill;
     border-width: input.has-focus ? 1px : 0;
     border-color: Theme.amber.with-alpha(0.6);
     TouchArea {
@@ -1367,6 +1524,7 @@ component TogetherField inherits Rectangle {
 component TogetherButton inherits Rectangle {
     in property <string> text;
     in property <bool> danger;
+    in property <bool> strong; // what the window is for: lit
     in property <bool> enabled: true;
     callback clicked();
     // As tall as a field, so one beside it lines up.
@@ -1374,10 +1532,18 @@ component TogetherButton inherits Rectangle {
     min-width: label.preferred-width + 26px;
     border-radius: 16px;
     opacity: enabled ? 1 : 0.45;
-    background: danger ? (ta.pressed ? #E8806A40 : ta.has-hover && enabled ? #E8806A30 : #E8806A1C)
+    background: strong ? (ta.has-hover && enabled ? Theme.amber.brighter(0.08) : Theme.amber) : danger ? (ta.pressed ? #E8806A40 : ta.has-hover && enabled ? #E8806A30 : #E8806A1C)
         : (ta.pressed ? #F1E5D214 : ta.has-hover && enabled ? #F1E5D224 : #F1E5D21A);
     border-width: 1px;
     border-color: danger ? #E8806A33 : #F1E5D214;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
     ta := TouchArea {
         mouse-cursor: root.enabled ? pointer : default;
         clicked => {
@@ -1389,7 +1555,7 @@ component TogetherButton inherits Rectangle {
 
     label := Text {
         text: root.text;
-        color: root.danger ? #E8806A : Theme.ivory;
+        color: root.strong ? #120D0B : root.danger ? #E8806A : Theme.ivory;
         font-size: 12px;
         font-weight: 600;
         vertical-alignment: center;
@@ -1437,15 +1603,20 @@ component TogetherHeading inherits Text {
 
 // The Listen Along popover over the now-playing bar: start or join a session, or see who's in it.
 component TogetherPanel inherits Rectangle {
+    // Comes up quickly rather than popping in.
+    property <float> up;
+    opacity: root.up;
+    animate up { duration: Ui.reduced-motion ? 0ms : 130ms; easing: ease-out; }
     width: 340px;
     height: lay.preferred-height;
     border-radius: 12px;
-    background: Theme.panel;
+    background: Theme.float;
     border-width: 1px;
-    border-color: Theme.smoke;
+    border-color: Theme.line;
     drop-shadow-blur: 30px;
     drop-shadow-color: #000000a0;
     init => {
+        self.up = 1;
         Ui.together-opened();
     }
     TouchArea { } // keeps clicks inside from closing the panel
@@ -1747,12 +1918,19 @@ component TogetherPanel inherits Rectangle {
 
 // A short message over the bottom of the page, with maybe one action and a close button.
 component ToastView inherits Rectangle {
+    // Comes up quickly rather than popping in.
+    property <float> up;
+    init => {
+        self.up = 1;
+    }
+    opacity: root.up;
+    animate up { duration: Ui.reduced-motion ? 0ms : 130ms; easing: ease-out; }
     height: 44px;
     width: min(row.preferred-width + 24px, 560px);
     border-radius: 10px;
-    background: #2A1E1AF2;
+    background: Theme.float;
     border-width: 1px;
-    border-color: #F1E5D21A;
+    border-color: Theme.line;
     drop-shadow-blur: 18px;
     drop-shadow-color: #00000080;
     accessible-role: text;
@@ -1819,9 +1997,9 @@ component EditSong inherits Rectangle {
     width: 380px;
     height: lay.preferred-height;
     border-radius: 12px;
-    background: Theme.panel;
+    background: Theme.float;
     border-width: 1px;
-    border-color: Theme.smoke;
+    border-color: Theme.line;
     drop-shadow-blur: 30px;
     drop-shadow-color: #000000a0;
     TouchArea { } // keeps clicks inside from closing it
@@ -1942,6 +2120,380 @@ component EditSong inherits Rectangle {
     }
 }
 
+// One song of an import: press it to leave it out or put it back.
+component ImportLine inherits Rectangle {
+    in property <ImportRow> song;
+    callback toggled();
+    callback other();
+    height: 52px;
+    border-radius: 8px;
+    background: ta.has-hover && root.song.state != 0 && root.song.state != 3 ? Theme.hover : transparent;
+    accessible-role: checkbox;
+    accessible-checkable: true;
+    accessible-checked: root.song.on;
+    accessible-label: root.song.title + ", " + root.song.artist;
+    accessible-action-default => {
+        root.toggled();
+    }
+    ta := TouchArea {
+        mouse-cursor: root.song.state == 1 || root.song.state == 2 ? pointer : default;
+        clicked => {
+            root.toggled();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 12px;
+        opacity: root.song.state == 0 || root.song.state == 3 ? 0.5 : root.song.on ? 1 : 0.4;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 16px;
+                height: 16px;
+                border-radius: 8px;
+                background: root.song.on ? Theme.amber : transparent;
+                border-width: root.song.on ? 0 : 1px;
+                border-color: Theme.beige.with-alpha(0.6);
+                if root.song.on: Icon {
+                    name: "check";
+                    width: 11px;
+                    height: 11px;
+                    color: #120D0B;
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Art {
+                width: 36px;
+                height: 36px;
+                source: root.song.art;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            horizontal-stretch: 1;
+            Text {
+                text: root.song.title;
+                color: Theme.ivory;
+                font-size: 13px;
+                font-weight: 600;
+                overflow: elide;
+            }
+            Text {
+                text: root.song.state == 3 ? (root.song.artist != "" ? root.song.artist + " \u{b7} " : "") + "Not found" : root.song.artist;
+                color: Theme.beige;
+                font-size: 12px;
+                overflow: elide;
+            }
+        }
+        // What the list said, beside what was found for it.
+        if root.song.asked != "": VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            width: 190px;
+            Text {
+                text: "Looked for";
+                color: Theme.dim;
+                font-size: 11px;
+            }
+            Text {
+                text: root.song.asked;
+                color: Theme.beige;
+                font-size: 12px;
+                overflow: elide;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            width: 32px;
+            if root.song.state == 2 && root.song.others > 0: IconButton {
+                icon: "repeat";
+                icon-size: 15px;
+                tooltip: "Try another match";
+                clicked => {
+                    root.other();
+                }
+            }
+        }
+        Text {
+            width: 38px;
+            text: root.song.time > 0 ? Fmt.time(root.song.time) : "";
+            color: Theme.beige;
+            font-size: 12px;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// Bringing a playlist over from another service: what to read, then what was found.
+component ImportWindow inherits Rectangle {
+    in property <length> room; // the window's height
+    callback close();
+    property <bool> asking: Ui.import-stage <= 1;
+    property <bool> reading: Ui.import-stage == 1;
+    property <bool> making: Ui.import-stage == 3;
+    property <float> up;
+    init => {
+        self.up = 1;
+    }
+    opacity: root.up;
+    animate up { duration: Ui.reduced-motion ? 0ms : 130ms; easing: ease-out; }
+    width: asking ? 460px : 640px;
+    height: asking ? ask.preferred-height : min(660px, root.room - 48px);
+    animate width, height { duration: Ui.reduced-motion ? 0ms : 220ms; easing: ease-out; }
+    border-radius: 14px;
+    background: Theme.float;
+    border-width: 1px;
+    border-color: Theme.line;
+    drop-shadow-blur: 30px;
+    drop-shadow-color: #000000a0;
+    clip: true;
+    TouchArea { }
+
+    ask := VerticalLayout {
+        visible: root.asking;
+        width: 460px;
+        padding: 20px;
+        spacing: 14px;
+        Text {
+            text: "Import a playlist";
+            color: Theme.ivory;
+            font-size: 17px;
+            font-weight: 700;
+        }
+        Text {
+            text: "Paste a public playlist link from Spotify, Apple Music or Deezer. For Liked Songs or a private playlist in Spotify, select the songs, copy them and paste them here.";
+            color: Theme.beige;
+            font-size: 13px;
+            wrap: word-wrap;
+        }
+        Rectangle {
+            height: 108px;
+            border-radius: 10px;
+            background: field.has-focus ? #00000066 : Theme.fill;
+            border-width: field.has-focus ? 1px : 0;
+            border-color: Theme.amber.with-alpha(0.6);
+            clip: true;
+            TouchArea {
+                mouse-cursor: MouseCursor.text;
+                clicked => {
+                    field.focus();
+                }
+            }
+            if field.text == "": Text {
+                x: 12px;
+                y: 10px;
+                text: "A link, or one song per line";
+                color: Theme.dim;
+                font-size: 13px;
+            }
+            typed := Flickable {
+                x: 12px;
+                y: 10px;
+                width: parent.width - 24px;
+                height: parent.height - 20px;
+                interactive: false;
+                content-width: self.width;
+                content-height: max(self.height, field.preferred-height);
+                field := TextInput {
+                    width: parent.width;
+                    height: max(typed.height, self.preferred-height);
+                    text <=> Ui.import-text;
+                    enabled: !root.reading;
+                    color: Theme.ivory;
+                    selection-background-color: Theme.amber.with-alpha(0.45);
+                    font-size: 13px;
+                    single-line: false;
+                    wrap: char-wrap;
+                    accessible-label: "Playlist link or songs";
+                    cursor-position-changed(at) => {
+                        if (at.y + typed.content-y < 0) {
+                            typed.content-y = -at.y;
+                        } else if (at.y + 18px + typed.content-y > typed.height) {
+                            typed.content-y = typed.height - at.y - 18px;
+                        }
+                    }
+                    init => {
+                        self.focus();
+                    }
+                    key-pressed(e) => {
+                        if (e.text == Key.Return && e.modifiers.control) {
+                            Ui.import-read(self.text);
+                            return accept;
+                        }
+                        reject
+                    }
+                }
+            }
+        }
+        if Ui.import-error != "": Text {
+            text: Ui.import-error;
+            color: #E8806A;
+            font-size: 13px;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            TogetherButton {
+                text: "Choose a file\u{2026}";
+                enabled: !root.reading;
+                clicked => {
+                    Ui.import-file();
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+            TogetherButton {
+                text: "Cancel";
+                clicked => {
+                    Ui.import-again();
+                    root.close();
+                }
+            }
+            TogetherButton {
+                text: root.reading ? "Reading\u{2026}" : "Continue";
+                strong: true;
+                enabled: !root.reading && Ui.import-text != "";
+                clicked => {
+                    Ui.import-read(Ui.import-text);
+                }
+            }
+        }
+    }
+
+    if !root.asking: VerticalLayout {
+        padding: 20px;
+        spacing: 12px;
+        HorizontalLayout {
+            spacing: 12px;
+            TogetherField {
+                horizontal-stretch: 1;
+                text <=> Ui.import-title;
+                placeholder: "Playlist name";
+            }
+            IconButton {
+                icon: "close";
+                tooltip: "Close";
+                tooltip-below: true;
+                clicked => {
+                    root.close();
+                }
+            }
+        }
+        if Ui.import-cut: Text {
+            text: "The link only gives the first songs of this playlist. To bring all of it, copy the songs in Spotify and paste them, or import a file.";
+            color: Theme.beige;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Chip {
+                text: "All " + Ui.import-total;
+                size: 28px;
+                picked: !Ui.import-only-check;
+                clicked => {
+                    Ui.import-only-check = false;
+                    Ui.import-filter(false);
+                }
+            }
+            if Ui.import-check > 0 || Ui.import-only-check: Chip {
+                text: "To check " + Ui.import-check;
+                size: 28px;
+                picked: Ui.import-only-check;
+                clicked => {
+                    Ui.import-only-check = true;
+                    Ui.import-filter(true);
+                }
+            }
+            Text {
+                horizontal-stretch: 1;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                text: Ui.import-paused ? "Stopped at " + Ui.import-done + " of " + Ui.import-total
+                    : Ui.import-done < Ui.import-total ? "Finding songs, " + Ui.import-done + " of " + Ui.import-total : "";
+                color: Ui.import-paused ? #E8806A : Theme.beige;
+                font-size: 12px;
+            }
+            if Ui.import-paused: TogetherButton {
+                text: "Try again";
+                clicked => {
+                    Ui.import-continue();
+                }
+            }
+        }
+        Rectangle {
+            height: 2px;
+            border-radius: 1px;
+            background: Theme.line;
+            Rectangle {
+                x: 0;
+                width: parent.width * (Ui.import-total > 0 ? Ui.import-done / Ui.import-total : 0);
+                border-radius: 1px;
+                background: Theme.amber;
+                animate width { duration: Ui.reduced-motion ? 0ms : 300ms; easing: ease-out; }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            list := ListView {
+                vertical-scrollbar-policy: always-off;
+                for r[i] in Ui.import-rows: ImportLine {
+                    song: r;
+                    init => {
+                        Ui.import-row-shown(i);
+                    }
+                    changed song => {
+                        if (r.art.width == 0) {
+                            Ui.import-row-shown(i);
+                        }
+                    }
+                    toggled => {
+                        Ui.import-toggle(i);
+                    }
+                    other => {
+                        Ui.import-other(i);
+                    }
+                }
+            }
+            ScrollBar {
+                x: parent.width - self.width;
+                height: parent.height;
+                content-y <=> list.content-y;
+                content-height: list.content-height;
+                visible-height: list.visible-height;
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            TogetherButton {
+                text: "Start over";
+                enabled: !root.making;
+                clicked => {
+                    Ui.import-again();
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+            TogetherButton {
+                text: root.making ? "Creating\u{2026}" : Ui.import-picked == 1 ? "Create with 1 song" : "Create with " + Ui.import-picked + " songs";
+                strong: true;
+                enabled: !root.making && Ui.import-picked > 0 && (Ui.import-done == Ui.import-total || Ui.import-paused);
+                clicked => {
+                    Ui.import-create(Ui.import-title);
+                }
+            }
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     title: "Ember";
     icon: @image-url("../icons/ember-256.png");
@@ -1971,20 +2523,19 @@ export component AppWindow inherits Window {
     animate sidebar-w { duration: 200ms; easing: ease-out; }
     animate panel-w { duration: 250ms; easing: ease-out; }
 
-    // A ceiling-light strip and a vignette. Static, so free per frame.
-    Rectangle {
-        y: 0;
-        height: 1px;
-        background: @linear-gradient(90deg, #E9A15F00 0%, #E9A15F55 50%, #E9A15F00 100%);
-    }
-    Rectangle {
-        background: @radial-gradient(circle, #00000000 50%, #00000090 100%);
+    Room {
+        focus-x: Ui.stage-open ? stage.art-x + stage.art-size / 2 : self.width * 0.62;
+        focus-y: Ui.stage-open ? stage.art-y + stage.art-size / 2 : self.height * 0.3;
+        focus-size: Ui.stage-open ? stage.art-size : self.height * 0.42;
     }
 
     keys := FocusScope {
         // The stage's keys come first, whatever has focus (a field that would take Esc for
         // itself, say): F11 opens and closes it, Esc leaves it.
         capture-key-pressed(e) => {
+            if !Ui.signed-in {
+                return reject;
+            }
             if (e.text == Key.F11) {
                 if Ui.stage-open || Ui.np.active {
                     Ui.stage-toggle();
@@ -1998,6 +2549,9 @@ export component AppWindow inherits Window {
             reject
         }
         key-pressed(e) => {
+            if !Ui.signed-in {
+                return reject;
+            }
             // Any key brings up the stage's controls.
             if (Ui.stage-open) {
                 stage.wake();
@@ -2034,6 +2588,10 @@ export component AppWindow inherits Window {
                 return accept;
             }
             if (e.text == Key.Escape) {
+                if (Ui.import-open) {
+                    Ui.import-open = false;
+                    return accept;
+                }
                 if (Ui.toast-text != "" && !Ui.menu-open) {
                     Ui.toast-dismiss();
                     return accept;
@@ -2111,11 +2669,25 @@ export component AppWindow inherits Window {
             visible: !Ui.stage-open;
             property <bool> settings: Ui.page.kind == PageKind.settings;
             property <bool> has-rows: Ui.page-count > 0 && !self.settings;
+            // Pages that open with a banner.
+            property <bool> banner: Ui.page.kind == PageKind.album || Ui.page.kind == PageKind.playlist
+                || Ui.page.kind == PageKind.artist || Ui.page.kind == PageKind.song || Ui.page.kind == PageKind.liked;
+            background: #0606068C;
+            // A hero brings its own colours: the room is dark behind it, so the two don't mix.
+            if has-rows && (banner || Ui.page.kind == PageKind.home): Rectangle {
+                y: -Ui.page-top;
+                height: parent.height * 0.66;
+                background: @linear-gradient(180deg, #060606F2 0%, #060606E6 50%, #06060600 100%);
+            }
             if has-rows: PageView { }
             if settings: SettingsPage { }
             // Over the page, which scrolls under it.
             VerticalLayout {
-                TopBar { }
+                TopBar {
+                    scrolled: (has-rows || settings) && Ui.page-top > (banner ? 220px : Ui.page.kind == PageKind.home ? 180px : 64px);
+                    title: banner && Ui.collection.title != "" ? Ui.collection.title : Ui.page.title;
+                    playable: banner || Ui.page.playable;
+                }
                 if !has-rows && !settings: StatusPage {
                     vertical-stretch: 1;
                 }
@@ -2145,6 +2717,31 @@ export component AppWindow inherits Window {
         if Ui.toast-text != "": ToastView {
             x: Ui.stage-open ? (parent.width - self.width) / 2 : sidebar-w + (parent.width - sidebar-w - panel-w - self.width) / 2;
             y: Ui.stage-open ? 24px : parent.height - bar.height - self.height - 16px;
+        }
+
+        // Search suggestions: a press anywhere but them or the field puts them away.
+        if Ui.suggest-open && Ui.suggestions.length > 0 && !Ui.sidebar-collapsed && !Ui.stage-open: Rectangle {
+            for r in [
+                { x: sidebar-w, y: 0px, w: parent.width - sidebar-w, h: parent.height },
+                { x: 0px, y: 46px, w: sidebar-w, h: parent.height - 46px },
+            ]: TouchArea {
+                x: r.x;
+                y: r.y;
+                width: max(0px, r.w);
+                height: max(0px, r.h);
+                pointer-event(e) => {
+                    if (e.kind == PointerEventKind.down) {
+                        keys.focus();
+                    }
+                }
+            }
+            Suggestions {
+                x: 10px;
+                y: 46px;
+                picked => {
+                    keys.focus();
+                }
+            }
         }
 
         if Ui.eq-open: TouchArea {
@@ -2198,6 +2795,37 @@ export component AppWindow inherits Window {
             }
         }
 
+        // Importing: closing it leaves the songs being looked up.
+        if Ui.import-open: Rectangle {
+            background: #00000080;
+            TouchArea {
+                clicked => {
+                    Ui.import-open = false;
+                    keys.focus();
+                }
+            }
+
+            FocusScope {
+                key-pressed(e) => {
+                    if e.text == Key.Escape {
+                        Ui.import-open = false;
+                        keys.focus();
+                        return accept;
+                    }
+                    reject
+                }
+                ImportWindow {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    room: parent.height;
+                    close => {
+                        Ui.import-open = false;
+                        keys.focus();
+                    }
+                }
+            }
+        }
+
         // A press anywhere outside the menu closes it.
         if Ui.menu-open: TouchArea {
             pointer-event(e) => {
@@ -2210,6 +2838,8 @@ export component AppWindow inherits Window {
             x: max(4px, min(Ui.menu-at.x, parent.width - self.width - 8px));
             y: max(4px, min(Ui.menu-at.y, parent.height - self.height - 8px));
         }
+
+        if !Ui.signed-in: Welcome { }
 
         // Naming a new playlist: a press anywhere but the field puts it away. (A click elsewhere
         // doesn't take the keyboard from it, so the field can't tell by itself.)

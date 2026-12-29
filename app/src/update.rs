@@ -309,10 +309,13 @@ pub fn watch(report: impl Fn(Status) + Send + Sync + Clone + 'static) {
         });
 }
 
+/// Tells the version started that this one is still on its way out.
+pub const RESTARTED: &str = "--restarted";
+
 /// Starts the installed version (call as this one exits).
 pub fn restart() {
     if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).spawn();
+        let _ = std::process::Command::new(exe).arg(RESTARTED).spawn();
     }
 }
 

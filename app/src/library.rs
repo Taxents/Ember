@@ -81,51 +81,6 @@ impl App {
 
     // ---- account ---------------------------------------------------------------------------
 
-    pub(crate) fn sign_in(&mut self) {
-        let ui = self.ui();
-        let g = ui.global::<Ui>();
-        g.set_signing_in(true);
-        self.account_seq += 1;
-        self.renewing = false;
-        let client = self.client.clone();
-        // The sign-in window runs its own message loop on its own thread.
-        std::thread::spawn(move || {
-            let r = signin::sign_in(&webview_dir())
-                .map_err(|e| e.to_string())
-                .and_then(|c| Session::new(c).map_err(|e| e.to_string()))
-                .and_then(|s| {
-                    s.save().map_err(|e| e.to_string())?;
-                    client.set_session(Some(s));
-                    Ok(())
-                });
-            let _ = slint::invoke_from_event_loop(move || {
-                with(|a| {
-                    a.ui().global::<Ui>().set_signing_in(false);
-                    if let Err(e) = r {
-                        log::warn!("sign-in: {e}");
-                        a.notify_with("Sign-in didn't finish", "Try again", |a| a.sign_in());
-                    }
-                    a.account_changed();
-                    a.reload();
-                });
-            });
-        });
-    }
-
-    pub(crate) fn sign_out(&mut self) {
-        Session::delete();
-        self.client.set_session(None);
-        self.account_seq += 1;
-        self.renewing = false;
-        workers::spawn(|| signin::forget(&webview_dir()));
-        self.account_changed();
-        self.navigate(Route {
-            kind: PageKind::Home,
-            id: String::new(),
-            title: "Home".into(),
-        });
-    }
-
     /// Refreshes the account name, avatar and sidebar playlists.
     pub(crate) fn account_changed(&mut self) {
         let signed_in = self.client.signed_in();
@@ -136,6 +91,8 @@ impl App {
         self.page_cache.clear();
         self.account = None;
         self.playlists.clear();
+        self.hidden_lists.clear();
+        self.library_wish.clear();
         self.playlist_rows.set_vec(Vec::new());
         g.set_account_name(SharedString::new());
         g.set_account_photo(Image::default());
@@ -143,11 +100,13 @@ impl App {
             return;
         }
         let client = self.client.clone();
+        let seq = self.account_seq;
         workers::run(
             move || client.account(),
-            |r| {
+            move |r| {
                 with(|a| match r {
-                    _ if !a.client.signed_in() => {}
+                    // Signed out, or in to another, meanwhile.
+                    _ if !a.client.signed_in() || seq != a.account_seq => {}
                     Ok(acc) => {
                         a.ui()
                             .global::<Ui>()
@@ -187,7 +146,7 @@ impl App {
                             .into_iter()
                             .flat_map(|s| s.items)
                             .filter_map(|i| match i {
-                                Item::Playlist(p) if p.id != "VLLM" => Some(p),
+                                Item::Playlist(p) if p.id != "VLLM" && p.id != LIKED => Some(p),
                                 _ => None,
                             })
                             .collect();
@@ -245,12 +204,17 @@ impl App {
         let p = self.playlists.remove(from);
         self.playlists
             .insert(if to > from { to - 1 } else { to }, p);
-        self.settings.playlist_order = self
-            .playlists
-            .iter()
-            .chain(&self.hidden_lists)
-            .map(|p| p.id.clone())
-            .collect();
+        let service = self.client.service();
+        // The other services' keep theirs.
+        self.settings
+            .playlist_order
+            .retain(|id| Service::of(id) != service);
+        self.settings.playlist_order.extend(
+            self.playlists
+                .iter()
+                .chain(&self.hidden_lists)
+                .map(|p| p.id.clone()),
+        );
         self.save_later();
         let all = self
             .playlists
@@ -335,12 +299,12 @@ impl App {
         }
     }
 
-    /// Account actions need an account: without one, a toast offers to sign in.
+    /// Account actions need an account: without one, a toast says so.
     pub(crate) fn needs_account(&mut self, to: &str) -> bool {
         if self.client.signed_in() {
             return false;
         }
-        self.notify_with(format!("Sign in to {to}"), "Sign in", |a| a.sign_in());
+        self.notify(format!("Sign in to {to}"));
         true
     }
 
@@ -412,73 +376,6 @@ impl App {
                 });
             },
         );
-    }
-
-    /// YouTube has turned this session away (its cookies expired or were revoked): the sign-in
-    /// browser renews it unseen. True when the session is out of use.
-    pub(crate) fn session_check(&mut self) -> bool {
-        if !self.client.session_expired() {
-            return false;
-        }
-        if !self.renewing {
-            self.renew_session();
-        }
-        true
-    }
-
-    /// Has the browser kept from signing in renew the session's cookies, and takes them once
-    /// YouTube accepts them (showing your account and the page again). When it can't, the
-    /// session is forgotten, so the app shows you signed out rather than signed in with nothing
-    /// to show, and a toast offers to sign in again.
-    fn renew_session(&mut self) {
-        self.renewing = true;
-        let seq = self.account_seq;
-        let client = self.client.clone();
-        // The browser runs its own message loop on its own thread.
-        std::thread::spawn(move || {
-            // Your account still showing: one odd reply, not the session dying.
-            let r = if client.recheck() {
-                Ok(None)
-            } else {
-                signin::renew(&webview_dir())
-                    .map_err(|e| e.to_string())
-                    .and_then(|c| Session::new(c).map_err(|e| e.to_string()))
-                    .and_then(|s| {
-                        Client::new(Some(s.clone()))
-                            .account()
-                            .map_err(|e| format!("still turned away: {e}"))?;
-                        Ok(Some(s))
-                    })
-            };
-            let _ = slint::invoke_from_event_loop(move || {
-                with(|a| {
-                    // Signed in or out meanwhile: that's the session now.
-                    if seq != a.account_seq {
-                        return;
-                    }
-                    a.renewing = false;
-                    match r {
-                        Ok(None) => {}
-                        Ok(Some(s)) => {
-                            log::info!("session renewed");
-                            if let Err(e) = s.save() {
-                                log::warn!("session: {e}");
-                            }
-                            a.client.set_session(Some(s));
-                            a.account_changed();
-                            a.reload();
-                        }
-                        Err(e) => {
-                            log::warn!("session renewal: {e}");
-                            Session::delete();
-                            a.client.set_session(None);
-                            a.account_changed();
-                            a.notify_with("YouTube signed you out", "Sign in", |a| a.sign_in());
-                        }
-                    }
-                });
-            });
-        });
     }
 
     /// One of the sidebar's playlists that you made (its byline is your name).
@@ -806,9 +703,7 @@ impl App {
                     move || client.rate(&id, Like::Dislike),
                     |r| {
                         if let Err(e) = r {
-                            with(|a| {
-                                a.account_failed("tell YouTube not to recommend it", &e, None)
-                            });
+                            with(|a| a.account_failed("pass that on", &e, None));
                         }
                     },
                 );
@@ -922,24 +817,31 @@ impl App {
             move |r| {
                 with(|a| match r {
                     Ok(id) => {
-                        // In the sidebar at once: YouTube's list takes a while to have it.
-                        let id = format!("VL{}", id.trim_start_matches("VL"));
-                        let card = PlaylistCard {
-                            id: id.clone(),
-                            title: made.clone(),
-                            ..Default::default()
-                        };
-                        a.library_wish.retain(|(w, _)| *w != id);
-                        a.library_wish.push((id, Some(card)));
-                        let all = a.playlists.iter().chain(&a.hidden_lists).cloned().collect();
-                        a.set_playlists(all);
-                        a.load_playlists();
+                        a.playlist_made(id, &made);
                         a.notify(format!("Created '{made}'"));
                     }
                     Err(e) => a.account_failed("create the playlist", &e, None),
                 });
             },
         );
+    }
+
+    /// Shows a playlist just made in the sidebar at once (YouTube's list takes a while to have
+    /// it); returns its browse id.
+    pub(crate) fn playlist_made(&mut self, id: String, title: &str) -> String {
+        let id = self.client.playlist_page_id(&id);
+        let card = PlaylistCard {
+            id: id.clone(),
+            title: title.into(),
+            ..Default::default()
+        };
+        self.library_wish.retain(|(w, _)| *w != id);
+        self.library_wish.push((id.clone(), Some(card)));
+        let all = self.playlists.iter().chain(&self.hidden_lists);
+        let all = all.cloned().collect();
+        self.set_playlists(all);
+        self.load_playlists();
+        id
     }
 
     /// Deletes one of your playlists on YouTube, then everywhere here.

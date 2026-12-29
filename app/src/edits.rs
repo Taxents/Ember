@@ -287,7 +287,7 @@ fn join(a: &[Named]) -> String {
 }
 
 /// The artist YouTube Music has by exactly this name (any case), as it spells it.
-fn artist(client: &music_core::yt::Client, name: &str) -> Option<Named> {
+fn artist(client: &music_core::service::Client, name: &str) -> Option<Named> {
     use music_core::yt::model::SearchFilter;
     let r = client.search(name, Some(SearchFilter::Artists)).ok()?;
     r.top.into_iter().chain(r.items).find_map(|i| match i {

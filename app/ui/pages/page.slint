@@ -1,7 +1,7 @@
 // The page list: the collection header, track rows, shelves of cards, the grid and placeholders.
 
 import { RadioSearch } from "../radio.slint";
-import { Theme, Icon, IconButton, PillButton, Art, ScrollBar, ExplicitBadge, UploadBadge, MiniVisualizer } from "../widgets.slint";
+import { Chip, Theme, Icon, IconButton, PillButton, Art, ScrollBar, ExplicitBadge, UploadBadge, MiniVisualizer } from "../widgets.slint";
 import { PageKind, RowKind, LyricLine, Card, TrackRow, Ui } from "../types.slint";
 
 // ---- pages --------------------------------------------------------------------------------
@@ -10,8 +10,22 @@ import { PageKind, RowKind, LyricLine, Card, TrackRow, Ui } from "../types.slint
 export component CollectionHeader inherits Rectangle {
     in property <length> banner-h;
     property <bool> wide: Ui.collection.wide;
-    property <length> cover-size: root.wide ? 0px : min(root.banner-h * 0.68, 300px);
+    // Beside the cover, the title and buttons keep at least 300px; a cover left too small for
+    // that isn't shown (a narrow window with the side panel open).
+    property <length> cover-room: min(root.banner-h * 0.68, 300px, root.width - 422px);
+    property <bool> bare: root.wide || root.cover-room < 110px;
+    property <length> cover-size: root.bare ? 0px : root.cover-room;
     property <length> cover-w: root.cover-size;
+    property <length> title-w: root.width - (root.bare ? 68px : root.cover-w + 56px + 34px + 32px);
+    // A long title gets smaller, then a second line, before it's cut short.
+    property <length> title-size: root.width < 480px ? 34px : one-line.preferred-width <= root.title-w ? 48px
+        : one-line.preferred-width <= root.title-w * 1.35 ? 35px : 32px;
+    one-line := Text {
+        visible: false;
+        text: Ui.collection.title;
+        font-size: 48px;
+        font-weight: 800;
+    }
 
     Rectangle {
         y: 0;
@@ -30,16 +44,18 @@ export component CollectionHeader inherits Rectangle {
             vertical-alignment: ImageVerticalAlignment.bottom;
         }
 
-        // Vertical-blind ribbing over the banner.
-        Image {
+        // Vertical-blind ribbing over the banner, fading out with it.
+        for k in 6: Image {
+            y: k * root.banner-h / 6;
             width: parent.width;
-            height: parent.height;
+            height: root.banner-h / 6;
+            opacity: [1, 1, 1, 0.7, 0.35, 0.1][k];
             source: @image-url("../ribbing.png");
             horizontal-tiling: repeat;
             vertical-tiling: repeat;
         }
 
-        if !root.wide: Rectangle {
+        if !root.bare: Rectangle {
             x: parent.width - root.cover-w - 56px;
             y: (root.banner-h - root.cover-size) / 2 + 8px;
             width: root.cover-w;
@@ -58,11 +74,22 @@ export component CollectionHeader inherits Rectangle {
         }
     }
 
+    // The title's height at its size, for at most three lines.
+    wrapped := Text {
+        visible: false;
+        width: root.title-w;
+        text: Ui.collection.title;
+        font-size: root.title-size;
+        font-weight: 800;
+        letter-spacing: -0.6px;
+        wrap: word-wrap;
+    }
+
     // The title block sits on the banner, bottom-left, clear of the cover.
     VerticalLayout {
         x: 34px;
         y: 0;
-        width: parent.width - (root.wide ? 68px : root.cover-w + 56px + 34px + 32px);
+        width: root.title-w;
         height: root.banner-h - 22px;
         spacing: 2px;
         alignment: end;
@@ -84,8 +111,11 @@ export component CollectionHeader inherits Rectangle {
         if Ui.collection.logo.width == 0 && !Ui.collection.logo-pending && !Ui.renaming: title := Text {
             text: Ui.collection.title;
             color: Theme.ivory;
-            font-size: 44px;
+            font-size: root.title-size;
             font-weight: 800;
+            letter-spacing: -0.6px;
+            wrap: word-wrap;
+            height: min(wrapped.preferred-height, root.title-size * 3.7);
             overflow: elide;
             // Your own playlist: click the name to rename it.
             TouchArea {
@@ -120,7 +150,7 @@ export component CollectionHeader inherits Rectangle {
                 text: Ui.collection.title;
                 color: Theme.ivory;
                 selection-background-color: Theme.amber.with-alpha(0.45);
-                font-size: 44px;
+                font-size: root.title-size;
                 font-weight: 800;
                 single-line: true;
                 vertical-alignment: center;
@@ -412,7 +442,7 @@ export component ColumnTitles inherits Rectangle {
     // Recommendations have an add button where the plays go.
     in property <bool> plays: true;
     property <bool> album: Ui.collection.album;
-    property <length> fixed: 12px + 16px + 30px + (root.album ? 0px : 44px + 14px) + 84px + 44px + 4 * 14px;
+    property <length> fixed: 12px + 16px + 30px + (root.album ? 0px : 44px + 14px) + 84px + 44px + 28px + 5 * 14px;
     property <length> flex: max(0px, root.width - root.fixed);
 
     HorizontalLayout {
@@ -450,6 +480,10 @@ export component ColumnTitles inherits Rectangle {
             text: "Time";
             horizontal-alignment: right;
         }
+
+        Rectangle {
+            width: 28px;
+        }
     }
 }
 
@@ -467,10 +501,10 @@ export component CollectionRow inherits Rectangle {
     property <bool> wide: root.album || root.track.wide;
     // The play button and the album link have their own touch areas; the row counts as hovered
     // over them too, so nothing flickers as the mouse crosses them.
-    property <bool> hovered: ta.has-hover || play-ta.has-hover || album-ta.has-hover || add-ta.has-hover;
+    property <bool> hovered: ta.has-hover || play-ta.has-hover || album-ta.has-hover || add-ta.has-hover || more.hovered;
     property <bool> dragging: Ui.collection.editable && !root.track.suggested && ta.pressed && abs(ta.mouse-y - ta.pressed-y) > 4px;
     // Title and album share what the fixed columns leave, 3:2 (title alone on albums).
-    property <length> fixed: 12px + 16px + 30px + (root.album ? 0px : 44px + 14px) + 84px + 44px + 4 * 14px;
+    property <length> fixed: 12px + 16px + 30px + (root.album ? 0px : 44px + 14px) + 84px + 44px + 28px + 5 * 14px;
     property <length> flex: max(0px, root.width - root.fixed);
     opacity: root.dragging ? 0.5 : root.track.unavailable ? 0.45 : 1;
 
@@ -599,7 +633,7 @@ export component CollectionRow inherits Rectangle {
                 alignment: start;
                 Text {
                     text: root.track.title;
-                    color: Theme.ivory;
+                    color: root.track.current ? Theme.amber : Theme.ivory;
                     font-size: 14px;
                     font-weight: 550;
                     overflow: elide;
@@ -702,6 +736,21 @@ export component CollectionRow inherits Rectangle {
             horizontal-alignment: right;
             vertical-alignment: center;
         }
+
+        // The song's menu, for those who don't think to right-click.
+        Rectangle {
+            width: 28px;
+            more := IconButton {
+                visible: root.hovered || row-focus.has-focus;
+                icon: "more";
+                tooltip: "More";
+                size: 28px;
+                icon-size: 16px;
+                clicked => {
+                    Ui.context("track", root.index, "", { x: self.absolute-position.x - 200px, y: self.absolute-position.y + 32px });
+                }
+            }
+        }
     }
 }
 
@@ -713,7 +762,7 @@ export component CardView inherits Rectangle {
     in property <int> index;
     // A video's card is 16:9 wide, so its art comes out as tall as a square card's.
     property <length> art-h: root.card.tile ? root.width * 0.56 : root.card.video ? root.width * 9 / 16 : root.width;
-    property <bool> hovered: ta.has-hover || play-ta.has-hover;
+    property <bool> hovered: ta.has-hover || play-ta.has-hover || more-ta.has-hover;
     height: root.card.tile ? root.art-h : root.art-h + 46px;
     init => {
         Ui.card-shown(root.line, root.index);
@@ -766,7 +815,7 @@ export component CardView inherits Rectangle {
         width: root.width;
         height: root.art-h;
         border-radius: root.card.round ? root.width / 2 : 8px;
-        background: root.card.tile ? root.card.color : Theme.smoke;
+        background: root.card.tile ? root.card.color : Theme.fill;
         drop-shadow-blur: 18px;
         drop-shadow-offset-y: 5px;
         drop-shadow-color: #00000070;
@@ -807,6 +856,11 @@ export component CardView inherits Rectangle {
         border-radius: 18px;
         visible: root.card.playable && root.hovered;
         background: play-ta.has-hover ? Theme.amber : #120D0BD9;
+        accessible-role: button;
+        accessible-label: "Play " + root.card.title;
+        accessible-action-default => {
+            Ui.card-play(root.line, root.index);
+        }
         drop-shadow-blur: 10px;
         drop-shadow-color: #00000080;
         Icon {
@@ -822,6 +876,31 @@ export component CardView inherits Rectangle {
             mouse-cursor: pointer;
             clicked => {
                 Ui.card-play(root.line, root.index);
+            }
+        }
+    }
+
+    // Its menu, opposite Play (artists' round pictures have no corner for it).
+    Rectangle {
+        x: root.width - self.width - 10px;
+        y: root.art-h - self.height - 14px;
+        width: 28px;
+        height: 28px;
+        border-radius: 14px;
+        visible: root.card.playable && !root.card.round && root.hovered;
+        background: more-ta.has-hover ? Theme.ivory : #120D0BD9;
+        accessible-role: button;
+        accessible-label: "More";
+        Icon {
+            name: "more";
+            width: 15px;
+            height: 15px;
+            color: more-ta.has-hover ? Theme.carbon : Theme.ivory;
+        }
+        more-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                Ui.context("card", root.line, root.index, { x: self.absolute-position.x, y: self.absolute-position.y + 32px });
             }
         }
     }
@@ -1098,6 +1177,7 @@ export component PageView inherits Rectangle {
     property <length> video-h: min((root.view-w - 68px) * 9 / 16, root.view-h * 0.75);
     property <int> serial: Ui.page-serial;
     init => {
+        Ui.page-top = 0;
         Ui.columns-changed(root.columns);
         Ui.page-metrics(root.banner-h, root.grid-card, root.view-h, root.view-w);
     }
@@ -1162,6 +1242,7 @@ export component PageView inherits Rectangle {
         content-height: Ui.page-height;
         changed content-y => {
             Ui.page-scrolled(-self.content-y);
+            Ui.page-top = -self.content-y;
         }
         flicked => {
             root.centring = false;
@@ -1232,29 +1313,11 @@ export component PageView inherits Rectangle {
                     spacing: 6px;
                     alignment: start;
                     height: 34px;
-                    for label[j] in Ui.album-sorts: Rectangle {
-                        width: sort-text.preferred-width + 28px;
-                        height: 34px;
-                        border-radius: 17px;
-                        background: Ui.album-sort == j ? Theme.ivory
-                            : sort-ta.has-hover ? #F1E5D224 : #F1E5D214;
-                        accessible-role: button;
-                        accessible-label: label;
-                        accessible-checked: Ui.album-sort == j;
-                        accessible-action-default => {
+                    for label[j] in Ui.album-sorts: Chip {
+                        text: label;
+                        picked: Ui.album-sort == j;
+                        clicked => {
                             Ui.album-sort-picked(j);
-                        }
-                        sort-text := Text {
-                            text: label;
-                            color: Ui.album-sort == j ? Theme.carbon : Theme.ivory;
-                            font-size: 13px;
-                            font-weight: 600;
-                        }
-                        sort-ta := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => {
-                                Ui.album-sort-picked(j);
-                            }
                         }
                     }
                 }
@@ -1271,29 +1334,11 @@ export component PageView inherits Rectangle {
                         { id: "6m", label: "Last 6 months" },
                         { id: "1y", label: "Last year" },
                         { id: "all", label: "All time" },
-                    ]: Rectangle {
-                        property <bool> picked: Ui.page.id == p.id || (Ui.page.id == "" && p.id == "1m");
-                        width: period-text.preferred-width + 28px;
-                        height: 34px;
-                        border-radius: 17px;
-                        background: picked ? Theme.ivory : period-ta.has-hover ? #F1E5D224 : #F1E5D214;
-                        accessible-role: button;
-                        accessible-label: p.label;
-                        accessible-checked: picked;
-                        accessible-action-default => {
+                    ]: Chip {
+                        text: p.label;
+                        picked: Ui.page.id == p.id || (Ui.page.id == "" && p.id == "1m");
+                        clicked => {
                             Ui.navigate(PageKind.artists, p.id, "Artists");
-                        }
-                        period-text := Text {
-                            text: p.label;
-                            color: picked ? Theme.carbon : Theme.ivory;
-                            font-size: 13px;
-                            font-weight: 600;
-                        }
-                        period-ta := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => {
-                                Ui.navigate(PageKind.artists, p.id, "Artists");
-                            }
                         }
                     }
                 }
@@ -1331,7 +1376,8 @@ export component PageView inherits Rectangle {
             }
             if row.kind == RowKind.columns: ColumnTitles {
                 wide: row.wide;
-                plays: !row.suggested;
+                // Only YouTube says how often a song was played.
+                plays: !row.suggested && Ui.service == 0;
                 x: 24px;
                 width: parent.width - 48px;
             }

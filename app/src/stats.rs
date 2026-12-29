@@ -7,6 +7,7 @@
 //! change), then one short line per play, `[unix time, video id, seconds heard]`. A year of
 //! heavy listening is a few hundred kB, read in a moment at start.
 
+use music_core::service::Service;
 use music_core::yt::model::{Named, Thumb, Track};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -129,6 +130,25 @@ impl Log {
                 }
                 Err(_) => {}
             }
+        }
+        log
+    }
+
+    /// Only what was played on one service: another's ids lead nowhere on it.
+    pub fn only(self, service: Service) -> Log {
+        let mut log = Log::default();
+        let mut moved = HashMap::new();
+        for p in &self.plays {
+            let s = &self.songs[p.song];
+            if Service::of(&s.id) != service {
+                continue;
+            }
+            let song = *moved.entry(p.song).or_insert_with(|| log.put(s.clone()));
+            log.push(Play {
+                at: p.at,
+                song,
+                secs: p.secs,
+            });
         }
         log
     }
@@ -575,6 +595,23 @@ mod tests {
         for i in 0..n {
             log.add(t, NOW - days_ago * DAY + u64::from(i), secs);
         }
+    }
+
+    #[test]
+    fn each_service_has_its_own_plays() {
+        let mut log = Log::default();
+        log.add(&track("a", &[("Ada", "UCada")], None), 1, 60);
+        log.add(
+            &track("spotify:track:b", &[("Bo", "spotify:artist:b")], None),
+            2,
+            60,
+        );
+        log.add(&track("a", &[("Ada", "UCada")], None), 3, 60);
+        let yt = log.clone().only(Service::YouTube);
+        assert_eq!((yt.songs.len(), yt.plays.len()), (1, 2));
+        let sp = log.only(Service::Spotify);
+        assert_eq!(sp.songs[sp.plays[0].song].id, "spotify:track:b");
+        assert_eq!(sp.plays.len(), 1);
     }
 
     #[test]

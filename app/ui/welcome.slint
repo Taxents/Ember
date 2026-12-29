@@ -1,0 +1,318 @@
+// Signed out: which music service to listen with. Over the whole window, on the same warm dark.
+
+import { Theme, Icon, IconButton, PillButton } from "widgets.slint";
+import { Ui } from "types.slint";
+
+component ServiceButton inherits Rectangle {
+    in property <string> name;
+    in property <string> icon;
+    // The one Ember suggests.
+    in property <bool> main;
+    in property <int> number;
+    property <bool> busy: Ui.signing-in == root.number;
+    property <bool> away: Ui.signing-in >= 0 && !self.busy;
+    property <color> ink: root.main ? Theme.carbon : Theme.ivory;
+    callback clicked();
+    function go() {
+        if Ui.signing-in < 0 {
+            root.clicked();
+        }
+    }
+    height: 60px;
+    border-radius: 16px;
+    background: root.main
+        ? (ta.pressed ? Theme.amber.darker(0.12) : ta.has-hover && !root.away ? Theme.amber.brighter(0.07) : Theme.amber)
+        : (ta.pressed ? #FFC79414 : ta.has-hover && !root.away ? #FFC7942E : #FFC7941C);
+    border-width: root.main ? 0px : 1px;
+    border-color: #F1E5D21A;
+    drop-shadow-blur: root.main ? 34px : 0px;
+    drop-shadow-offset-y: root.main ? 8px : 0px;
+    drop-shadow-color: root.main ? Theme.amber.with-alpha(0.28) : transparent;
+    opacity: root.away ? 0.35 : 1;
+    animate opacity { duration: Ui.reduced-motion ? 0ms : 180ms; easing: ease-out; }
+    animate background { duration: Ui.reduced-motion ? 0ms : 120ms; }
+    accessible-role: button;
+    accessible-label: root.name;
+    accessible-enabled: Ui.signing-in < 0;
+    accessible-action-default => {
+        root.go();
+    }
+    ta := TouchArea {
+        mouse-cursor: Ui.signing-in < 0 ? pointer : default;
+        clicked => {
+            root.go();
+        }
+    }
+    fs := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return {
+                root.go();
+                return accept;
+            }
+            reject
+        }
+    }
+    if fs.has-focus: Rectangle {
+        border-radius: root.border-radius;
+        border-width: 2px;
+        border-color: Theme.ivory;
+    }
+    Icon {
+        x: 22px;
+        name: root.icon;
+        width: 24px;
+        height: 24px;
+        color: root.ink;
+    }
+    Text {
+        x: 62px;
+        width: parent.width - 80px;
+        text: root.busy ? "Waiting for " + root.name + "…" : root.name;
+        color: root.ink;
+        font-size: 16px;
+        font-weight: 650;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+component Step inherits HorizontalLayout {
+    in property <string> number;
+    in property <string> text;
+    spacing: 12px;
+    Rectangle {
+        width: 22px;
+        height: 22px;
+        border-radius: 11px;
+        background: Theme.fill-hover;
+        Text {
+            text: root.number;
+            color: Theme.amber;
+            font-size: 12px;
+            font-weight: 700;
+        }
+    }
+    VerticalLayout {
+        horizontal-stretch: 1;
+        spacing: 8px;
+        Text {
+            height: 22px;
+            text: root.text;
+            color: Theme.ivory;
+            font-size: 13px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        @children
+    }
+}
+
+// Spotify lets an app in by its owner's Client ID: made once, in Spotify's dashboard.
+component SpotifyId inherits VerticalLayout {
+    spacing: 18px;
+    function go() {
+        Ui.sign-in(1, id.text);
+    }
+    Step {
+        number: "1";
+        text: "Make an app in Spotify's dashboard";
+        HorizontalLayout {
+            alignment: start;
+            PillButton {
+                text: "Open dashboard";
+                primary: false;
+                clicked => {
+                    Ui.open-spotify-dashboard();
+                }
+            }
+        }
+    }
+    Step {
+        number: "2";
+        text: "Give it this redirect address, and tick Web API";
+        Rectangle {
+            height: 36px;
+            border-radius: 9px;
+            background: Theme.fill;
+            Text {
+                x: 12px;
+                text: "http://127.0.0.1:5588/login";
+                color: Theme.beige;
+                font-family: "Consolas";
+                font-size: 13px;
+                vertical-alignment: center;
+            }
+            IconButton {
+                x: parent.width - self.width - 3px;
+                size: 30px;
+                icon-size: 15px;
+                icon: copied.running ? "check" : "link";
+                tooltip: "Copy";
+                clicked => {
+                    Ui.copy-redirect();
+                    copied.running = true;
+                }
+            }
+            copied := Timer {
+                interval: 1.6s;
+                running: false;
+                triggered => {
+                    self.running = false;
+                }
+            }
+        }
+    }
+    Step {
+        number: "3";
+        text: "Paste its Client ID";
+        Rectangle {
+            height: 36px;
+            border-radius: 9px;
+            background: id.has-focus ? #00000066 : Theme.fill;
+            border-width: id.has-focus ? 1px : 0px;
+            border-color: Theme.amber.with-alpha(0.6);
+            TouchArea {
+                mouse-cursor: MouseCursor.text;
+                clicked => {
+                    id.focus();
+                }
+            }
+            if id.text == "": Text {
+                x: 12px;
+                text: "Client ID";
+                color: Theme.dim;
+                font-size: 13px;
+                vertical-alignment: center;
+            }
+            id := TextInput {
+                x: 12px;
+                width: parent.width - 24px;
+                color: Theme.ivory;
+                selection-background-color: Theme.amber.with-alpha(0.45);
+                font-family: "Consolas";
+                font-size: 13px;
+                single-line: true;
+                vertical-alignment: center;
+                read-only: Ui.signing-in >= 0;
+                accessible-label: "Client ID";
+                accepted => {
+                    root.go();
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        padding-top: 6px;
+        spacing: 10px;
+        alignment: end;
+        PillButton {
+            text: Ui.signing-in >= 0 ? "Cancel" : "Back";
+            primary: false;
+            clicked => {
+                Ui.sign-in-cancel();
+            }
+        }
+        PillButton {
+            text: Ui.signing-in >= 0 ? "Waiting for Spotify…" : "Continue";
+            clicked => {
+                if Ui.signing-in < 0 {
+                    root.go();
+                }
+            }
+        }
+    }
+}
+
+export component Welcome inherits Rectangle {
+    background: #0F0907;
+    // Nothing behind it is to be pressed.
+    TouchArea { }
+    // The lamp the room is lit by.
+    Rectangle {
+        background: @radial-gradient(circle, #E9A15F2E 0%, #E9A15F10 34%, #E9A15F00 66%);
+    }
+
+    property <float> up;
+    init => {
+        self.up = 1;
+    }
+    VerticalLayout {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.preferred-height) / 2 + (1 - root.up) * 10px;
+        width: Ui.spotify-id-wanted ? 420px : 360px;
+        height: self.preferred-height;
+        opacity: root.up;
+        animate opacity, y { duration: Ui.reduced-motion ? 0ms : 420ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+        Image {
+            source: @image-url("../icons/ember-256.png");
+            height: 84px;
+            image-fit: contain;
+        }
+        Rectangle { height: 20px; }
+        Text {
+            text: Ui.spotify-id-wanted ? "Connect Spotify" : "Where do you listen?";
+            color: Theme.ivory;
+            font-size: 28px;
+            font-weight: 800;
+            letter-spacing: -0.4px;
+            horizontal-alignment: center;
+        }
+        Rectangle { height: 30px; }
+
+        if !Ui.spotify-id-wanted: VerticalLayout {
+            spacing: 12px;
+            ServiceButton {
+                number: 0;
+                name: "YouTube Music";
+                icon: "youtube";
+                main: true;
+                clicked => {
+                    Ui.sign-in(0, "");
+                }
+            }
+            ServiceButton {
+                number: 1;
+                name: "Spotify";
+                icon: "spotify";
+                clicked => {
+                    Ui.sign-in(1, "");
+                }
+            }
+            ServiceButton {
+                number: 2;
+                name: "Apple Music";
+                icon: "notes";
+                clicked => {
+                    Ui.sign-in(2, "");
+                }
+            }
+        }
+        if Ui.spotify-id-wanted: SpotifyId { }
+
+        // Below: what went wrong, or a way out of waiting. Its room is always kept.
+        Rectangle {
+            height: 58px;
+            if Ui.sign-in-error != "": Text {
+                y: 16px;
+                width: parent.width;
+                text: Ui.sign-in-error;
+                color: Theme.amber;
+                font-size: 13px;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+                accessible-role: text;
+            }
+            // YouTube Music's window is closed by its own X.
+            if Ui.signing-in > 0 && !Ui.spotify-id-wanted: PillButton {
+                x: (parent.width - self.width) / 2;
+                y: 18px;
+                text: "Cancel";
+                primary: false;
+                clicked => {
+                    Ui.sign-in-cancel();
+                }
+            }
+        }
+    }
+}

@@ -1,11 +1,14 @@
 //! Music core: audio engine, YouTube Music client and player logic. No UI dependencies.
 
 pub mod audio;
+pub mod import;
 pub mod lyrics;
 pub mod net;
 pub mod paths;
 pub mod player;
 pub mod radio;
+pub mod secret;
+pub mod service;
 pub mod video;
 pub mod yt;
 
@@ -17,6 +20,9 @@ pub enum Error {
     Net(String),
     /// YouTube refused or returned something we can't use (e.g. not playable).
     Unavailable(String),
+    /// The service won't play anything for this account, not just this song (no Premium, signed
+    /// out). Worth telling people word for word.
+    Refused(String),
     /// Malformed or unsupported media.
     Media(String),
     /// Audio device failure.
@@ -32,6 +38,7 @@ impl std::fmt::Display for Error {
         match self {
             Error::Net(s) => write!(f, "network: {s}"),
             Error::Unavailable(s) => write!(f, "unavailable: {s}"),
+            Error::Refused(s) => write!(f, "refused: {s}"),
             Error::Media(s) => write!(f, "media: {s}"),
             Error::Device(s) => write!(f, "audio device: {s}"),
             Error::Cancelled => write!(f, "cancelled"),

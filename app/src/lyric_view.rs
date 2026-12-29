@@ -189,6 +189,7 @@ pub fn stage_rows(l: &Lyrics) -> Vec<StageLine> {
                 }]
             };
             StageLine {
+                text: x.text().into(),
                 words: ModelRc::new(VecModel::from(words)),
                 start: if l.synced() { x.start as i32 } else { -1 },
                 end: if l.synced() { x.end as i32 } else { -1 },

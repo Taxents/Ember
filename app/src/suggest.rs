@@ -242,7 +242,10 @@ impl App {
         if r.kind != PageKind::Playlist || !self.header.as_ref().is_some_and(|h| h.editable) {
             return;
         }
-        let playlist = r.id.trim_start_matches("VL").to_string();
+        let playlist = match Service::of(&r.id) {
+            Service::YouTube => r.id.trim_start_matches("VL").to_string(),
+            _ => r.id.clone(),
+        };
         self.forget_page();
         let t = self.page_tracks.remove(ti);
         self.page_groups.remove(ti);

@@ -1,7 +1,11 @@
 //! The queue on top of the engine: what plays now, what plays next.
 
+use crate::Error;
 use crate::audio::{Engine, Event, Position};
 use std::collections::HashSet;
+
+/// This many songs failing in a row is no accident: stop, rather than race through the queue.
+const FAILURES: usize = 5;
 
 /// What the queue needs from the engine (a recording fake in tests).
 pub trait Playback {
@@ -335,9 +339,11 @@ impl<E: Playback> Player<E> {
                 handed_over: true,
                 ..
             } => log::debug!("{id} broke off, the next track carries on"),
-            Event::Failed { id, .. } if self.current() == Some(id.as_str()) => {
+            Event::Failed { id, error, .. } if self.current() == Some(id.as_str()) => {
                 self.failures += 1;
-                if self.failures < self.order.len() {
+                // Every other song would be turned away just the same.
+                let refused = matches!(error, Error::Refused(_));
+                if !refused && self.failures < self.order.len().min(FAILURES) {
                     self.next();
                 }
             }
@@ -665,6 +671,31 @@ mod tests {
         failed(&mut p, "b");
         // Two failures in a queue of two: no endless loop.
         assert_eq!(played(&p), "a b");
+    }
+
+    #[test]
+    fn songs_that_all_fail_arent_raced_through() {
+        let mut p = player("a b c d e f g h", 0);
+        for id in ["a", "b", "c", "d", "e"] {
+            failed(&mut p, id);
+        }
+        assert_eq!(played(&p), "a b c d e");
+        // One that plays starts the count again.
+        started(&mut p, "e");
+        failed(&mut p, "e");
+        assert_eq!(played(&p), "a b c d e f");
+    }
+
+    #[test]
+    fn a_refused_account_isnt_asked_about_every_song() {
+        let mut p = player("a b c", 0);
+        p.on_event(&Event::Failed {
+            id: "a".into(),
+            error: Error::Refused("no Premium".into()),
+            handed_over: false,
+        });
+        assert_eq!(played(&p), "a");
+        assert_eq!(shown(&p), "[a] b c");
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! a wrong one.
 
 use music_core::paths::{cache_dir, unix_now, write_atomic};
+use music_core::service::Service;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -83,7 +84,12 @@ fn find_in(kind: &Kind, name: &str, channel: Option<&str>) -> Option<String> {
             }
         };
     let by_channel = channel.and_then(|c| {
-        let resource = format!("https://www.youtube.com/channel/{c}");
+        let id = c.rsplit(':').next().unwrap_or(c);
+        let resource = match Service::of(c) {
+            Service::YouTube => format!("https://www.youtube.com/channel/{c}"),
+            Service::Spotify => format!("https://open.spotify.com/artist/{id}"),
+            Service::Apple => format!("https://music.apple.com/us/artist/{id}"),
+        };
         get(
             "https://musicbrainz.org/ws/2/url",
             &[
@@ -167,12 +173,28 @@ fn loose(s: &str) -> String {
 
 /// GET JSON, at most one request a second to each host (MusicBrainz's rule). `Ok(None)` is a
 /// plain "not found". `key` goes in fanart.tv's `api-key` header, not the URL, so it stays out
-/// of logs and proxies.
+/// of logs and proxies. MusicBrainz often says it's busy: asked again then, a little later.
 pub(crate) fn fetch(
     url: &str,
     query: &[(&str, &str)],
     key: Option<&str>,
 ) -> Result<Option<Value>, ()> {
+    for wait in [1, 3, 6] {
+        match ask(url, query, key) {
+            Err(Failed::Busy) => std::thread::sleep(Duration::from_secs(wait)),
+            Err(Failed::Other) => return Err(()),
+            Ok(v) => return Ok(v),
+        }
+    }
+    ask(url, query, key).map_err(|_| ())
+}
+
+enum Failed {
+    Busy,
+    Other,
+}
+
+fn ask(url: &str, query: &[(&str, &str)], key: Option<&str>) -> Result<Option<Value>, Failed> {
     static LAST: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
     let host = url.split('/').nth(2).unwrap_or_default().to_string();
     // One request a second per host: this one's turn is booked, then waited for unlocked, so
@@ -199,13 +221,14 @@ pub(crate) fn fetch(
     if let Some(key) = key {
         req = req.header("api-key", key);
     }
-    let mut r = req.call().map_err(|_| ())?;
+    let mut r = req.call().map_err(|_| Failed::Other)?;
     match r.status().as_u16() {
         200 => Ok(r.body_mut().read_json::<Value>().ok()),
         404 => Ok(None),
+        429 | 503 => Err(Failed::Busy),
         c => {
             log::debug!("MusicBrainz/fanart.tv lookup: HTTP {c}");
-            Err(())
+            Err(Failed::Other)
         }
     }
 }

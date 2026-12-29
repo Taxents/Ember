@@ -7,7 +7,10 @@
 //!   then the host picks a moment a little ahead and everyone starts at it, to the device frame.
 //! * Song changes are timed in advance: the host works out when its song ends, and everyone
 //!   starts the next one at that moment plus [`GAP`] (the silence absorbs how far the devices
-//!   drifted over the song). Nothing is corrected while a song plays, so nothing is ever cut.
+//!   are apart by then).
+//! * While a song plays the host says where it is ([`Beat`]). A listener that drifted, started
+//!   late or missed some audio moves back into step ([`Follow`]): by running a hair fast or
+//!   slow, or with a short crossfade when it is far off. The host's audio is never touched.
 //! * Someone joining mid-song prepares the song a few seconds ahead of the host and starts
 //!   exactly when the host gets there; nobody else hears a thing. Live radio can't be joined
 //!   midway (everyone must decode the same bytes from the same point), so a join restarts the
@@ -15,6 +18,10 @@
 //! * Radio: the host relays the station's own bytes and everyone decodes the same audio.
 //! * A listener whose link drops keeps playing and rejoins by itself ("Reconnecting to …");
 //!   the host takes it back in from the next song start.
+//! * Everyone hears a song from their own service. Everything said names the host's songs; a
+//!   listener on another service finds each one there shortly before it's due ([`Mine`]), and
+//!   sits a song out that isn't there. What such a listener asks for is told by name, and the
+//!   host finds it on its own. Spotify's and Apple's players are timed too, less exactly.
 //! * What a listener sends is trusted no further than it must be: songs are taken by id (the
 //!   host looks up the rest itself), queue edits name the song meant and the queue version they
 //!   were made on, the restarts and requests a listener can cause are rate-limited, what they
@@ -25,9 +32,11 @@
 
 use crate::{App, Ui, with};
 use music_core::audio::Event;
+use music_core::audio::follow::{Fix, Follow};
 use music_core::player::Repeat;
 use music_core::radio::{self, relay};
-use music_core::yt::model::Track;
+use music_core::service::Service;
+use music_core::yt::model::{Named, Track};
 use serde::{Deserialize, Serialize};
 use slint::{ComponentHandle, ModelRc, SharedString, TimerMode, VecModel};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -36,10 +45,32 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use together::{Guest, GuestEvent, Host, HostEvent, PeerId};
 
-/// Silence between songs: room for the devices' clocks to have drifted apart over a song.
-const GAP: Duration = Duration::from_millis(40);
+/// Silence between songs: room for how far apart the devices may be by then.
+const GAP: Duration = Duration::from_millis(15);
+/// The host says where it is every this many ticks, and every tick for this many after a start
+/// or a join, so a late start is put right at once.
+const BEAT_EVERY: u32 = 3;
+const BEAT_BURST: u32 = 10;
+/// Marks a [`Beat`] among the raw frames, where a station's epoch would be. Versions from before
+/// beats take it for a station they don't have and ignore it.
+const BEAT: u64 = u64::MAX;
+/// This close to a song's end nothing is put right: the next start does.
+const NEAR_END_MS: f64 = 3000.0;
+/// Songs a listener on another service finds ahead of time, from the current one.
+const FIND_AHEAD: usize = 4;
+/// Tries before a song counts as not there, and the wait after one that failed.
+const FIND_TRIES: u8 = 3;
+const FIND_AGAIN: Duration = Duration::from_secs(3);
+/// A song that can't follow the one before by itself is got ready this long before it's due.
+const CUE_AHEAD: Duration = Duration::from_secs(4);
+/// Songs a listener can ask for by name at once, and how many are found per round trip.
+const MAX_NAMED: usize = 100;
+const NAMED_CHUNK: usize = 4;
+/// How far ahead a listener that is far off starts again.
+const REALIGN_LEAD_MS: f64 = 400.0;
 /// Someone joining prepares the song this far ahead of the host.
 const JOIN_LEAD_MS: f64 = 4000.0;
+const MAX_JOIN_LEAD_MS: f64 = 16_000.0;
 /// The least time between saying when to start and starting.
 const START_MARGIN: Duration = Duration::from_millis(250);
 /// The most a listener's round trip adds to that: a slower one is started late and catches up
@@ -120,6 +151,10 @@ pub enum Down {
     RadioEnd {
         epoch: u64,
     },
+    /// A song asked for by name isn't on the host's service.
+    Missing {
+        title: String,
+    },
 }
 
 /// Listener to host.
@@ -139,6 +174,31 @@ pub enum Up {
         offset_us: u64,
     },
     Request(Ask),
+}
+
+/// Where the host is: `ms` into `id` is heard at `at` (host clock, µs).
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct Beat {
+    id: String,
+    ms: f64,
+    at: u64,
+    /// How exactly the host knows that (ms).
+    #[serde(default)]
+    within: f64,
+}
+
+impl Beat {
+    /// As a raw frame.
+    fn frame(&self) -> Vec<u8> {
+        let mut f = BEAT.to_le_bytes().to_vec();
+        f.extend(serde_json::to_vec(self).unwrap_or_default());
+        f
+    }
+
+    /// The beat in a raw frame, if that's what it is.
+    fn parse(frame: &[u8]) -> Option<Beat> {
+        serde_json::from_slice(frame.strip_prefix(&BEAT.to_le_bytes())?).ok()
+    }
 }
 
 /// What a listener clicked, for the host to do (positions in the queue as shown here). Sent as
@@ -199,6 +259,106 @@ pub enum Ask {
     },
     Shuffle(bool),
     Repeat(u8),
+    /// Songs of another service, for the host to find on its own.
+    Named {
+        songs: Vec<Wanted>,
+        how: How,
+    },
+}
+
+/// What to do with songs asked for by name.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+pub enum How {
+    Play {
+        start: Option<usize>,
+        shuffle: Option<bool>,
+    },
+    Next,
+    Last,
+}
+
+/// A song by name. It is only ever searched for: what plays is what the host's service has.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Wanted {
+    title: String,
+    artists: Vec<String>,
+    album: String,
+    ms: Option<u64>,
+    explicit: bool,
+}
+
+impl Wanted {
+    fn of(t: &Track) -> Wanted {
+        Wanted {
+            title: t.title.clone(),
+            artists: t.artists.iter().map(|a| a.name.clone()).collect(),
+            album: t.album.as_ref().map(|a| a.name.clone()).unwrap_or_default(),
+            ms: t.duration_ms,
+            explicit: t.explicit,
+        }
+    }
+
+    /// As something to look for; nothing a listener sends is longer than a name should be.
+    fn track(self) -> Track {
+        let short = |s: String| s.chars().take(200).collect::<String>();
+        let named = |s: String| Named {
+            name: short(s),
+            id: None,
+        };
+        Track {
+            title: short(self.title),
+            artists: self.artists.into_iter().take(8).map(named).collect(),
+            album: Some(named(self.album)).filter(|a| !a.name.is_empty()),
+            duration_ms: self.ms,
+            explicit: self.explicit,
+            ..Default::default()
+        }
+    }
+}
+
+/// Songs asked for by name, being found.
+struct Finding {
+    /// Tells it from one that replaced it.
+    n: u64,
+    peer: PeerId,
+    by: String,
+    left: VecDeque<Wanted>,
+    how: How,
+}
+
+/// The host's song on a listener's own service.
+#[derive(Clone, PartialEq, Debug)]
+enum Mine {
+    Asked,
+    Here(String),
+    Nowhere,
+    /// Looking for it went wrong this often; again from then on.
+    Failed(u8, Instant),
+}
+
+/// What a listener can do about one of the host's songs.
+#[derive(PartialEq, Debug)]
+enum Heard {
+    Here(String),
+    Wait,
+    Nowhere,
+}
+
+/// Whether `id` is the same song for everyone on `service`: one in someone's own Apple Music
+/// library isn't.
+fn shared(service: Service, id: &str) -> bool {
+    let library = |raw: &str| raw.starts_with("i.") || raw.starts_with("l.");
+    plays_on(service, id) && !id.strip_prefix("apple:song:").is_some_and(library)
+}
+
+/// `id` of the host's, given what was found so far.
+fn heard_as(mine: &HashMap<String, Mine>, service: Service, id: &str) -> Heard {
+    match mine.get(id) {
+        Some(Mine::Here(own)) => Heard::Here(own.clone()),
+        Some(Mine::Nowhere) => Heard::Nowhere,
+        None if shared(service, id) => Heard::Here(id.to_string()),
+        _ => Heard::Wait,
+    }
 }
 
 struct Member {
@@ -208,6 +368,8 @@ struct Member {
     synced: bool,
     /// The last start it was asked to prepare: the only `Ready` it may answer.
     issued: Option<u64>,
+    /// How far ahead it gets a song ready when it joins; more after each time too short.
+    lead: f64,
     /// When it last had itself started again.
     resynced: Option<Instant>,
     /// What it may still ask for.
@@ -273,6 +435,12 @@ pub struct Hosting {
     backlog: VecDeque<String>,
     /// A lookup is under way.
     lookup_busy: bool,
+    /// Ticks since the last start or join (see [`BEAT_EVERY`]).
+    beats: u32,
+    /// Songs asked for by name, one request after the other.
+    finding: VecDeque<Finding>,
+    find_busy: bool,
+    finds: u64,
 }
 
 pub struct Listening {
@@ -295,6 +463,17 @@ pub struct Listening {
     ver: u64,
     /// A start was timed for then: how late it was heard is checked a little after.
     started: Option<Instant>,
+    follow: Follow,
+    /// The host's songs as the queue shows them, by the host's ids.
+    order: Vec<String>,
+    /// The host's songs here, where they aren't simply the same.
+    mine: HashMap<String, Mine>,
+    /// A start to prepare as soon as its song is found.
+    cue: Option<(String, u64)>,
+    /// The song couldn't be played: when to ask the host to be brought in again.
+    lost: Option<Instant>,
+    /// When the next song starts, to end one that runs longer here.
+    ends: Option<Instant>,
 }
 
 pub enum Session {
@@ -309,6 +488,17 @@ fn us_of(t: Instant) -> u64 {
         us + (t - now).as_micros() as u64
     } else {
         us.saturating_sub((now - t).as_micros() as u64)
+    }
+}
+
+/// Where a song is at any time, given that it is at `ms` at `at`.
+fn t_at(at: Instant, ms: f64) -> impl Fn(Instant) -> f64 {
+    move |now| {
+        if now >= at {
+            ms + (now - at).as_secs_f64() * 1000.0
+        } else {
+            ms - (at - now).as_secs_f64() * 1000.0
+        }
     }
 }
 
@@ -333,13 +523,28 @@ fn repeat_of(r: u8) -> Repeat {
     }
 }
 
-/// A song id a listener may name: a YouTube video id or a station.
+/// A song id a listener may name: a YouTube video id, a Spotify or Apple Music track or a station.
 fn playable_id(id: &str) -> bool {
-    radio::is_station(id)
-        || id.len() == 11
-            && id
-                .bytes()
+    let plain = |s: &str, len: usize| {
+        s.len() == len
+            && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    let number = |s: &str| (1..=20).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    radio::is_station(id)
+        || match (
+            id.strip_prefix("spotify:track:"),
+            id.strip_prefix("apple:song:"),
+        ) {
+            (Some(raw), _) => plain(raw, 22),
+            (_, Some(raw)) => number(raw),
+            _ => plain(id, 11),
+        }
+}
+
+/// Whether a song plays on `service` (stations play on any).
+fn plays_on(service: Service, id: &str) -> bool {
+    radio::is_station(id) || Service::of(id) == service
 }
 
 /// The play-order position a listener meant: `at` in the queue window starting at `from`, if
@@ -408,7 +613,42 @@ fn placeholder(id: String) -> Track {
     }
 }
 
+fn open_session(name: &str) -> Result<Host<Up, Down>, together::Error> {
+    #[cfg(debug_assertions)]
+    if crate::rehearsal::on() {
+        return Host::start_local(name);
+    }
+    Host::start(name)
+}
+
+fn join_session(code: &str, name: &str) -> Result<Guest<Up, Down>, together::Error> {
+    #[cfg(debug_assertions)]
+    if crate::rehearsal::on() {
+        return Guest::join_local(code, name);
+    }
+    let code = together::parse_code(code).ok_or(together::Error::InvalidCode)?;
+    Guest::join(&code, name)
+}
+
 impl App {
+    /// The rehearsal's own invite code.
+    #[cfg(debug_assertions)]
+    pub(crate) fn rehearsal_code(&self) -> Option<String> {
+        match &self.together {
+            Some(Session::Hosting(h)) => h.link.local_code(),
+            _ => None,
+        }
+    }
+
+    /// Hosting: how many listeners are ready to play along.
+    #[cfg(debug_assertions)]
+    pub(crate) fn rehearsal_guests(&self) -> usize {
+        match &self.together {
+            Some(Session::Hosting(h)) => h.members.iter().filter(|m| m.synced).count(),
+            _ => 0,
+        }
+    }
+
     pub(crate) fn hosting(&self) -> bool {
         matches!(self.together, Some(Session::Hosting(_)))
     }
@@ -436,8 +676,19 @@ impl App {
             return true;
         }
         let ver = l.ver;
-        let (order, _) = self.player.up_next();
-        let id_at = |at: usize| order.get(at).map(|s| s.to_string());
+        let id_at = |at: usize| l.order.get(at).cloned();
+        // The host knows this service's songs by id only if it's on it as well.
+        let service = self.client.service();
+        let same = l
+            .order
+            .iter()
+            .find(|id| !radio::is_station(id))
+            .is_some_and(|id| Service::of(id) == service);
+        let by_id = |v: &[Track]| {
+            v.iter()
+                .all(|t| radio::is_station(&t.video_id) || same && shared(service, &t.video_id))
+        };
+        let named = |v: &[Track]| v.iter().map(Wanted::of).take(MAX_NAMED).collect();
         let ask = match r {
             Req::Toggle => Ask::Toggle,
             Req::Next => Ask::Next,
@@ -445,6 +696,25 @@ impl App {
             Req::Seek(ms) => Ask::Seek(ms),
             Req::Shuffle(on) => Ask::Shuffle(on),
             Req::Repeat(r) => Ask::Repeat(r),
+            Req::Play {
+                tracks,
+                start,
+                shuffle,
+            } if !by_id(&tracks) => {
+                // From the one meant on, as only so many can be looked for.
+                let from = start.unwrap_or(0).min(tracks.len());
+                Ask::Named {
+                    songs: named(&tracks[from..]),
+                    how: How::Play {
+                        start: start.map(|_| 0),
+                        shuffle,
+                    },
+                }
+            }
+            Req::Add { tracks, next } if !by_id(&tracks) => Ask::Named {
+                songs: named(&tracks),
+                how: if next { How::Next } else { How::Last },
+            },
             Req::Play {
                 tracks,
                 start,
@@ -481,7 +751,7 @@ impl App {
         if self.together.is_some() {
             return;
         }
-        let link = match Host::<Up, Down>::start(&self.together_name()) {
+        let link = match open_session(&self.together_name()) {
             Ok(h) => h,
             Err(e) => {
                 log::warn!("together: {e}");
@@ -528,6 +798,10 @@ impl App {
             looking_up: HashSet::new(),
             backlog: VecDeque::new(),
             lookup_busy: false,
+            beats: 0,
+            finding: VecDeque::new(),
+            find_busy: false,
+            finds: 0,
         })));
         self.together_copy_code(&code);
         self.together_copied();
@@ -539,10 +813,10 @@ impl App {
         if self.together.is_some() {
             return;
         }
-        let Some(code) = together::parse_code(code) else {
-            return self.together_status("That isn't an invite code");
-        };
-        let link = match Guest::<Up, Down>::join(&code, &self.together_name()) {
+        let link = match join_session(code, &self.together_name()) {
+            Err(together::Error::InvalidCode) => {
+                return self.together_status("That isn't an invite code");
+            }
             Ok(g) => g,
             Err(e) => {
                 log::warn!("together: {e}");
@@ -566,6 +840,12 @@ impl App {
             clock: false,
             ver: 0,
             started: None,
+            follow: Follow::default(),
+            order: Vec::new(),
+            mine: HashMap::new(),
+            cue: None,
+            lost: None,
+            ends: None,
         })));
         self.together_status("");
         self.show_together();
@@ -720,6 +1000,7 @@ impl App {
                     name,
                     synced: false,
                     issued: None,
+                    lead: JOIN_LEAD_MS,
                     resynced: None,
                     asks: Allowance::new(Instant::now()),
                 });
@@ -820,8 +1101,10 @@ impl App {
         }
         h.seq += 1;
         let seq = h.seq;
+        let mut lead = JOIN_LEAD_MS;
         if let Some(m) = h.members.iter_mut().find(|m| m.peer == peer) {
             m.issued = Some(seq);
+            lead = m.lead;
         }
         if t.paused {
             // Ready and held: the resume's start includes them.
@@ -835,7 +1118,12 @@ impl App {
             );
             return;
         }
-        let ms = t.ms_at(Instant::now()) + JOIN_LEAD_MS;
+        let ms = t.ms_at(Instant::now()) + lead;
+        // It would be over by then: in from the next one, whose time they get.
+        if t.duration_ms.is_some_and(|d| ms > d as f64) {
+            h.next_sent = None;
+            return;
+        }
         h.joins.insert(seq, (peer, ms));
         h.link.send(
             peer,
@@ -860,9 +1148,14 @@ impl App {
         if at < Instant::now() + start_margin(h.link.rtt_us(peer)) {
             // They took too long: again, further ahead.
             log::info!("together: join too slow, again");
+            if let Some(m) = h.members.iter_mut().find(|m| m.peer == peer) {
+                m.lead = (m.lead * 1.6).min(MAX_JOIN_LEAD_MS);
+            }
             return self.bring_in(peer);
         }
         h.link.send(peer, &Down::Start { seq, at: us_of(at) });
+        // Their first beats come once they have started.
+        h.beats = 0;
     }
 
     /// Everyone is ready (or the wait is over): start together a moment from now.
@@ -889,6 +1182,7 @@ impl App {
             at: us_of(at),
         });
         h.next_sent = None;
+        h.beats = 0;
         // Those not ready catch up once they are (their late `Ready` brings them in).
     }
 
@@ -929,9 +1223,71 @@ impl App {
             Some(Session::Hosting(_)) => {
                 self.try_start();
                 self.time_next();
+                self.beat();
             }
             Some(Session::Listening(_)) => self.listener_tick(),
             None => self.together_timer.stop(),
+        }
+    }
+
+    /// Tells everyone where this song is.
+    fn beat(&mut self) {
+        let Some(Session::Hosting(h)) = &mut self.together else {
+            return;
+        };
+        let Some(t) = self.player.engine.timing() else {
+            return;
+        };
+        if t.held || t.paused || h.barrier.is_some() || h.members.is_empty() {
+            return;
+        }
+        h.beats = h.beats.saturating_add(1);
+        if h.beats > BEAT_BURST && !h.beats.is_multiple_of(BEAT_EVERY) {
+            return;
+        }
+        let beat = Beat {
+            id: t.id,
+            ms: t.ms,
+            at: us_of(t.at),
+            within: self.player.engine.exact(),
+        };
+        h.link.broadcast_raw(&beat.frame());
+    }
+
+    /// Listening: the host is at `b`; back into step with it if we aren't.
+    fn follow_beat(&mut self, b: Beat) {
+        let Some(Session::Listening(l)) = &mut self.together else {
+            return;
+        };
+        let engine = &self.player.engine;
+        let (Some(at), Some(t)) = (l.link.host_to_local_us(b.at), engine.timing()) else {
+            return l.follow.reset();
+        };
+        let near_end = t
+            .duration_ms
+            .is_some_and(|d| b.ms.max(t.ms) + NEAR_END_MS > d as f64);
+        let ours = heard_as(&l.mine, self.client.service(), &b.id) == Heard::Here(t.id.clone());
+        if !ours || t.held || t.paused || l.prepared.is_some() || near_end {
+            return l.follow.reset();
+        }
+        let at = together::to_instant(at);
+        let behind = b.ms - t.ms_at(at);
+        l.follow.within(engine.exact().max(b.within));
+        match l.follow.measured(behind, engine.nudging(), Instant::now()) {
+            None => {}
+            // A station can't be started from anywhere: it catches up in jumps.
+            Some(Fix::Restart) if !radio::is_station(&b.id) => {
+                let host = t_at(at, b.ms);
+                let ms = host(Instant::now()) + REALIGN_LEAD_MS;
+                let when = at + Duration::from_secs_f64((ms.floor() - b.ms).max(0.0) / 1000.0);
+                log::info!("together: {behind:.0} ms behind, starting again in step");
+                engine.realign(&t.id, ms as u64, when);
+            }
+            Some(Fix::Restart) => engine.nudge(behind),
+            Some(Fix::Move(ms)) => {
+                log::info!("together: {ms:.1} ms behind, moving into step");
+                engine.nudge(ms);
+            }
         }
     }
 
@@ -951,8 +1307,10 @@ impl App {
             return;
         };
         let at = t.instant_of(d as f64) + GAP;
+        // A service's player says it a little differently every time.
+        let close = Duration::from_secs_f64(self.player.engine.exact().max(2.0) / 1000.0);
         let same = h.next_sent.as_ref().is_some_and(|(id, w)| {
-            *id == next && (if *w > at { *w - at } else { at - *w }) < Duration::from_millis(2)
+            *id == next && (if *w > at { *w - at } else { at - *w }) < close
         });
         if same {
             return;
@@ -1020,7 +1378,10 @@ impl App {
 
     /// The host paused.
     pub(crate) fn together_paused(&mut self) {
-        if let Some(Session::Hosting(h)) = &self.together {
+        if let Some(Session::Hosting(h)) = &mut self.together {
+            // A start being prepared is off: playing on makes a new one.
+            h.barrier = None;
+            h.joins.clear();
             h.link.broadcast(&Down::Pause);
         }
     }
@@ -1130,6 +1491,7 @@ impl App {
                 }
                 _ => self.stale_request(peer),
             },
+            Ask::Named { songs, how } => self.find_named(peer, name, songs, how),
             Ask::Shuffle(on) => {
                 self.player.set_shuffle(on);
                 self.queue_changed();
@@ -1152,9 +1514,10 @@ impl App {
     /// returned) to look up, and stations new here are kept as [`SOME_STATION`] meanwhile.
     fn guest_tracks(&mut self, ids: Vec<String>, name: &str) -> (Vec<Track>, Vec<String>) {
         let mut new = Vec::new();
+        let service = self.client.service();
         let tracks: Vec<Track> = ids
             .into_iter()
-            .filter(|id| playable_id(id))
+            .filter(|id| playable_id(id) && plays_on(service, id))
             .take(MAX_IDS)
             .map(|id| {
                 if let Some(t) = self.known.get(&id) {
@@ -1297,6 +1660,9 @@ impl App {
             }
             GuestEvent::Closed(why) => self.together_leave(&why),
             GuestEvent::Raw(bytes) => {
+                if let Some(b) = Beat::parse(&bytes) {
+                    return self.follow_beat(b);
+                }
                 if bytes.len() >= 8
                     && let Some((epoch, relay)) = &l.relay
                     && bytes[..8] == epoch.to_le_bytes()
@@ -1320,9 +1686,9 @@ impl App {
                 repeat,
                 ver,
             } => {
+                l.order = tracks.iter().map(|t| t.video_id.clone()).collect();
                 l.by = by;
                 l.ver = ver;
-                let ids: Vec<String> = tracks.iter().map(|t| t.video_id.clone()).collect();
                 // Songs the host is still looking up come bare: what's known here stays.
                 for t in tracks {
                     if !t.title.is_empty() || !self.known.contains_key(&t.video_id) {
@@ -1331,9 +1697,8 @@ impl App {
                     }
                 }
                 self.player.repeat = repeat_of(repeat);
-                self.player.restore(ids, 0);
-                self.queue_changed();
-                self.show_now_playing(self.player.engine.position().is_some());
+                self.guest_queue(0);
+                self.guest_find();
             }
             Down::Members(names) => {
                 l.members = names;
@@ -1343,7 +1708,10 @@ impl App {
                 l.prepared = Some(seq);
                 l.start = None;
                 l.next = None;
-                self.player.engine.cue(&id, ms, None);
+                l.ends = None;
+                l.follow.reset();
+                l.cue = Some((id, ms));
+                self.guest_cue();
             }
             Down::Start { seq, at } => {
                 if l.prepared == Some(seq) {
@@ -1356,11 +1724,26 @@ impl App {
                     l.next = Some((id, at));
                     self.listener_tick();
                 }
-                None => self.player.engine.set_next(Some(&id)),
+                None => {
+                    if let Heard::Here(own) = heard_as(&l.mine, self.client.service(), &id) {
+                        self.player.engine.set_next(Some(&own));
+                    }
+                }
             },
-            Down::Pause => self.player.engine.pause(),
+            Down::Missing { title } => {
+                let host = l.host.clone();
+                self.notify(format!("{host}'s service doesn't have '{title}'"));
+            }
+            Down::Pause => {
+                l.next = None;
+                l.ends = None;
+                self.player.engine.pause();
+            }
             Down::Stop => {
                 l.prepared = None;
+                l.cue = None;
+                l.next = None;
+                l.ends = None;
                 self.player.engine.stop();
             }
             Down::Title { id, title } => self.station_title(&id, &title),
@@ -1411,9 +1794,14 @@ impl App {
         if let Some((id, at)) = l.next.clone()
             && let Some(t) = local(l, at)
         {
-            l.next = None;
-            self.player.engine.set_next_at(&id, t);
+            self.guest_next(&id, t);
         }
+        self.guest_end();
+        self.guest_find();
+        self.guest_back();
+        let Some(Session::Listening(l)) = &mut self.together else {
+            return;
+        };
         // How late the start was heard is known once it was: tell the host.
         if let Some(t) = l.started
             && Instant::now() >= t + Duration::from_secs(1)
@@ -1427,6 +1815,344 @@ impl App {
                 });
             }
         }
+    }
+
+    // ---- on another service than the host ----------------------------------------------------
+
+    /// Shows the host's queue, each song as this service has it where that's known.
+    fn guest_queue(&mut self, at: usize) {
+        let Some(Session::Listening(l)) = &self.together else {
+            return;
+        };
+        let service = self.client.service();
+        let ids = l
+            .order
+            .iter()
+            .map(|id| match heard_as(&l.mine, service, id) {
+                Heard::Here(own) => own,
+                _ => id.clone(),
+            })
+            .collect();
+        self.player.restore(ids, at);
+        self.queue_changed();
+        self.show_now_playing(self.player.engine.position().is_some());
+    }
+
+    /// Looks for the host's songs on this service: what's about to play first, one at a time.
+    fn guest_find(&mut self) {
+        let at = self.player.up_next().1;
+        let Some(Session::Listening(l)) = &mut self.together else {
+            return;
+        };
+        if l.mine.values().any(|m| *m == Mine::Asked) {
+            return;
+        }
+        let service = self.client.service();
+        let wanted = |id: &&String| match l.mine.get(*id) {
+            Some(Mine::Failed(_, again)) => Instant::now() >= *again,
+            Some(_) => false,
+            None => !shared(service, id),
+        };
+        let soon = l.cue.iter().map(|c| &c.0);
+        let soon = soon.chain(l.next.iter().map(|n| &n.0));
+        // Known by name so far; the rest come with the next queue.
+        let found = soon
+            .chain(l.order.iter().skip(at).take(FIND_AHEAD))
+            .filter(wanted)
+            .find_map(|id| {
+                let t = self.known.get(id).filter(|t| !t.title.is_empty())?;
+                Some((id.clone(), t.clone()))
+            });
+        let Some((id, track)) = found else { return };
+        let tries = match l.mine.insert(id.clone(), Mine::Asked) {
+            Some(Mine::Failed(n, _)) => n,
+            _ => 0,
+        };
+        let (client, session) = (self.client.clone(), l.session);
+        crate::workers::spawn(move || {
+            let r = crate::import::elsewhere(&client, &track);
+            let _ = slint::invoke_from_event_loop(move || {
+                with(|a| a.guest_found(session, id, tries, r));
+            });
+        });
+    }
+
+    fn guest_found(
+        &mut self,
+        session: u64,
+        id: String,
+        tries: u8,
+        r: music_core::Result<Option<Track>>,
+    ) {
+        if self.together_session() != Some(session) {
+            return;
+        }
+        let at = self.player.up_next().1;
+        let Some(Session::Listening(l)) = &mut self.together else {
+            return;
+        };
+        let mine = match r {
+            Ok(Some(t)) => {
+                let own = t.video_id.clone();
+                self.known
+                    .entry(own.clone())
+                    .or_insert_with(|| crate::edits::applied(t));
+                Mine::Here(own)
+            }
+            Ok(None) => Mine::Nowhere,
+            Err(e) if tries + 1 < FIND_TRIES => {
+                log::info!("together: looking for a song: {e}");
+                Mine::Failed(tries + 1, Instant::now() + FIND_AGAIN)
+            }
+            Err(e) => {
+                log::warn!("together: couldn't look for a song: {e}");
+                Mine::Nowhere
+            }
+        };
+        let here = matches!(mine, Mine::Here(_));
+        l.mine.insert(id, mine);
+        if here {
+            self.guest_queue(at);
+        }
+        self.guest_cue();
+        self.listener_tick();
+    }
+
+    /// Prepares the start the host asked for, once its song is found here.
+    fn guest_cue(&mut self) {
+        let service = self.client.service();
+        let Some(Session::Listening(l)) = &mut self.together else {
+            return;
+        };
+        let Some((id, ms)) = l.cue.clone() else {
+            return;
+        };
+        match heard_as(&l.mine, service, &id) {
+            Heard::Here(own) => {
+                l.cue = None;
+                self.player.engine.cue(&own, ms, None);
+            }
+            Heard::Wait => {
+                // The song before is over for everyone.
+                if self.player.engine.timing().is_some() {
+                    self.player.engine.stop();
+                }
+                self.guest_find();
+            }
+            Heard::Nowhere => {
+                l.cue = None;
+                // Nobody waits for this one.
+                if let Some(seq) = l.prepared.take() {
+                    l.link.send(&Up::Ready { seq });
+                }
+                self.player.engine.stop();
+                self.not_here(&id);
+            }
+        }
+    }
+
+    /// The host's next song is heard at `t`.
+    fn guest_next(&mut self, id: &str, t: Instant) {
+        let service = self.client.service();
+        let Some(Session::Listening(l)) = &mut self.together else {
+            return;
+        };
+        let (engine, now) = (&self.player.engine, Instant::now());
+        match heard_as(&l.mine, service, id) {
+            Heard::Here(own) if engine.timing().is_some() && engine.current(&own) => {
+                l.next = None;
+                l.ends = engine.own().then_some(t);
+                engine.set_next_at(&own, t);
+            }
+            // Nothing it could follow by itself.
+            Heard::Here(own) if t < now + CUE_AHEAD => {
+                l.next = None;
+                l.follow.reset();
+                // Too late for its start: in from a little further on.
+                let when = t.max(now + Duration::from_millis(JOIN_LEAD_MS as u64 / 2));
+                engine.cue(&own, (when - t).as_millis() as u64, Some(when));
+            }
+            Heard::Nowhere if t <= now => {
+                l.next = None;
+                engine.stop();
+                self.not_here(id);
+            }
+            _ => {}
+        }
+    }
+
+    /// A song that runs longer here than at the host's ends when the next one starts.
+    fn guest_end(&mut self) {
+        let Some(Session::Listening(l)) = &mut self.together else {
+            return;
+        };
+        let (Some(next), now) = (l.ends, Instant::now()) else {
+            return;
+        };
+        if next > now + Duration::from_millis(600) {
+            return;
+        }
+        l.ends = None;
+        let engine = &self.player.engine;
+        let last = Duration::from_millis(60);
+        if let Some(t) = engine.timing().filter(|t| !t.held && !t.paused)
+            && let Some(d) = t.duration_ms
+            && t.instant_of(d as f64) > next + last
+            && next > now + last * 2
+        {
+            engine.realign(
+                &t.id,
+                d.saturating_sub(last.as_millis() as u64),
+                next - last,
+            );
+        }
+    }
+
+    /// Back in once the song that couldn't be played was found by its name.
+    fn guest_back(&mut self) {
+        let (service, playing) = (self.client.service(), self.player.engine.timing().is_some());
+        let current = self.player.up_next().1;
+        let Some(Session::Listening(l)) = &mut self.together else {
+            return;
+        };
+        if playing {
+            l.lost = None;
+        }
+        let here = l
+            .order
+            .get(current)
+            .is_some_and(|id| matches!(heard_as(&l.mine, service, id), Heard::Here(_)));
+        if here && l.cue.is_none() && l.lost.is_some_and(|t| Instant::now() >= t) {
+            l.lost = Some(Instant::now() + RESYNC_EVERY + Duration::from_secs(1));
+            l.link.send(&Up::Resync);
+        }
+    }
+
+    fn not_here(&mut self, id: &str) {
+        let title = self.known.get(id).map(|t| t.title.clone());
+        let title = title.filter(|t| !t.is_empty());
+        let name = self.client.service().name();
+        self.notify(match title {
+            Some(t) => format!("'{t}' isn't on {name}"),
+            None => format!("This song isn't on {name}"),
+        });
+    }
+
+    /// Hosting: finds songs a listener on another service asked for by name.
+    fn find_named(&mut self, peer: PeerId, by: &str, songs: Vec<Wanted>, how: How) {
+        let Some(Session::Hosting(h)) = &mut self.together else {
+            return;
+        };
+        let mut left: VecDeque<Wanted> = songs.into_iter().take(MAX_NAMED).collect();
+        match how {
+            // Whatever was still being found belongs to a queue that's gone.
+            How::Play { .. } => h.finding.clear(),
+            // Each goes right after the current song: the last one first.
+            How::Next => left = left.into_iter().rev().collect(),
+            How::Last => {}
+        }
+        if left.is_empty() || h.finding.iter().map(|f| f.left.len()).sum::<usize>() > LOOKUPS {
+            return;
+        }
+        h.finds += 1;
+        h.finding.push_back(Finding {
+            n: h.finds,
+            peer,
+            by: by.to_string(),
+            left,
+            how,
+        });
+        self.find_more();
+    }
+
+    /// Finds the next few songs asked for by name; [`App::found_named`] goes on.
+    fn find_more(&mut self) {
+        let Some(Session::Hosting(h)) = &mut self.together else {
+            return;
+        };
+        if h.find_busy {
+            return;
+        }
+        let Some(f) = h.finding.front_mut() else {
+            return;
+        };
+        // The one to play now doesn't wait for others.
+        let n = match f.how {
+            How::Play { .. } => 1,
+            _ => NAMED_CHUNK,
+        };
+        let songs: Vec<Wanted> = f.left.drain(..n.min(f.left.len())).collect();
+        h.find_busy = true;
+        let (client, session, finding) = (self.client.clone(), h.session, f.n);
+        crate::workers::spawn(move || {
+            let found: Vec<(String, Option<Track>)> = songs
+                .into_iter()
+                .map(|w| {
+                    let t = w.track();
+                    let r = crate::import::elsewhere(&client, &t);
+                    if let Err(e) = &r {
+                        log::info!("together: looking for a song: {e}");
+                    }
+                    (t.title, r.ok().flatten())
+                })
+                .collect();
+            let _ = slint::invoke_from_event_loop(move || {
+                with(|a| a.found_named(session, finding, found));
+            });
+        });
+    }
+
+    fn found_named(&mut self, session: u64, finding: u64, found: Vec<(String, Option<Track>)>) {
+        let room = self.player.up_next().0.len() < MAX_QUEUE;
+        let Some(Session::Hosting(h)) = &mut self.together else {
+            return;
+        };
+        if h.session != session {
+            return;
+        }
+        h.find_busy = false;
+        let Some(f) = h.finding.front_mut().filter(|f| f.n == finding) else {
+            return self.find_more(); // replaced meanwhile
+        };
+        let (how, by, peer) = (f.how, f.by.clone(), f.peer);
+        let mut tracks = Vec::new();
+        for (title, t) in found {
+            match t {
+                Some(t) if room => {
+                    h.by.insert(t.video_id.clone(), by.clone());
+                    tracks.push(t);
+                }
+                Some(_) => {}
+                None => h.link.send(peer, &Down::Missing { title }),
+            }
+        }
+        // Once the first one plays, the rest goes after it.
+        if !tracks.is_empty() && matches!(how, How::Play { .. }) {
+            f.how = How::Last;
+        }
+        if f.left.is_empty() {
+            h.finding.pop_front();
+        }
+        for t in &tracks {
+            self.known
+                .entry(t.video_id.clone())
+                .or_insert_with(|| crate::edits::applied(t.clone()));
+        }
+        let ids: Vec<String> = tracks.iter().map(|t| t.video_id.clone()).collect();
+        if !tracks.is_empty() {
+            match how {
+                How::Play { start, shuffle } => self.play_list(tracks, start, shuffle),
+                How::Next => {
+                    self.player.insert_next(ids.into_iter().rev().collect());
+                    self.queue_changed();
+                }
+                How::Last => {
+                    self.player.append(ids);
+                    self.queue_changed();
+                }
+            }
+        }
+        self.find_more();
     }
 
     /// The engine's synced-start events.
@@ -1458,6 +2184,24 @@ impl App {
                 h.link.broadcast(&Down::Stop);
             }
             (Event::Finished, Some(Session::Hosting(h))) => h.link.broadcast(&Down::Stop),
+            // The next song: everyone comes into step with it at once.
+            (Event::Started { .. }, Some(Session::Hosting(h))) => h.beats = 0,
+            // Not to be had by that id here (another country's, say): maybe by its name.
+            (
+                Event::Failed {
+                    id,
+                    error: music_core::Error::Unavailable(_),
+                    ..
+                },
+                Some(Session::Listening(l)),
+            ) if !radio::is_station(id) && l.order.contains(id) && !l.mine.contains_key(id) => {
+                l.mine.insert(id.clone(), Mine::Failed(0, Instant::now()));
+                l.lost = Some(Instant::now() + Duration::from_secs(1));
+                if let Some(seq) = l.prepared.take() {
+                    l.link.send(&Up::Ready { seq });
+                }
+                self.guest_find();
+            }
             _ => {}
         }
     }
@@ -1491,6 +2235,25 @@ mod tests {
     }
 
     #[test]
+    fn a_beat_survives_the_trip_and_is_no_station() {
+        let b = Beat {
+            id: "dQw4w9WgXcQ".into(),
+            ms: 61_234.567,
+            at: 987_654_321,
+            within: 15.0,
+        };
+        let f = b.frame();
+        assert_eq!(Beat::parse(&f), Some(b));
+        // Stations' epochs count up from the first: never the mark.
+        assert_eq!(f[..8], u64::MAX.to_le_bytes());
+        assert_eq!(
+            Beat::parse(&[&7u64.to_le_bytes()[..], b"{}"].concat()),
+            None
+        );
+        assert_eq!(Beat::parse(&f[..12]), None);
+    }
+
+    #[test]
     fn a_slow_listener_delays_a_start_by_at_most_two_seconds() {
         assert_eq!(start_margin(None), START_MARGIN);
         assert_eq!(
@@ -1516,9 +2279,68 @@ mod tests {
     fn song_ids_listeners_may_name() {
         assert!(playable_id("dQw4w9WgXcQ"));
         assert!(playable_id("radio:hcx4T119"));
+        assert!(playable_id("spotify:track:4uLU6hMCjMI75M1A2tKUQC"));
+        assert!(!playable_id("spotify:track:../../x"));
+        assert!(plays_on(Service::Spotify, "radio:hcx4T119"));
+        assert!(!plays_on(Service::Spotify, "dQw4w9WgXcQ"));
         assert!(!playable_id(""));
         assert!(!playable_id("dQw4w9WgXc"));
         assert!(!playable_id("../../etc/pw"));
         assert!(!playable_id("radio:../x"));
+    }
+
+    #[test]
+    fn each_song_is_the_listeners_own() {
+        let yt = "dQw4w9WgXcQ";
+        let sp = "spotify:track:4uLU6hMCjMI75M1A2tKUQC";
+        let ap = "apple:song:1440870373";
+        let mut mine = HashMap::new();
+        let me = Service::Apple;
+        assert_eq!(heard_as(&mine, me, ap), Heard::Here(ap.into()));
+        assert_eq!(
+            heard_as(&mine, me, "radio:hcx4T119"),
+            Heard::Here("radio:hcx4T119".into())
+        );
+        assert_eq!(heard_as(&mine, me, sp), Heard::Wait, "to be found first");
+        // Someone's own library is only theirs.
+        assert_eq!(heard_as(&mine, me, "apple:song:i.abc"), Heard::Wait);
+        mine.insert(sp.to_string(), Mine::Asked);
+        assert_eq!(heard_as(&mine, me, sp), Heard::Wait);
+        mine.insert(sp.to_string(), Mine::Here(ap.into()));
+        assert_eq!(heard_as(&mine, me, sp), Heard::Here(ap.into()));
+        mine.insert(yt.to_string(), Mine::Nowhere);
+        assert_eq!(heard_as(&mine, me, yt), Heard::Nowhere);
+        // Known by the same id, but not to be had here: looked for by name.
+        mine.insert(ap.to_string(), Mine::Failed(0, Instant::now()));
+        assert_eq!(heard_as(&mine, me, ap), Heard::Wait);
+        assert!(playable_id(ap) && !playable_id("apple:song:i.abc") && !playable_id("apple:song:"));
+    }
+
+    #[test]
+    fn songs_asked_for_by_name_survive_the_trip() {
+        let w = Wanted {
+            title: "x".repeat(5000),
+            artists: vec!["The Weeknd".into(); 50],
+            album: String::new(),
+            ms: Some(200_000),
+            explicit: true,
+        };
+        let ask = Ask::Named {
+            songs: vec![w.clone()],
+            how: How::Play {
+                start: Some(0),
+                shuffle: None,
+            },
+        };
+        let s = serde_json::to_string(&Up::Request(ask)).unwrap();
+        let Ok(Up::Request(Ask::Named { mut songs, .. })) = serde_json::from_str(&s) else {
+            panic!("{s}");
+        };
+        let t = songs.remove(0).track();
+        assert_eq!((t.title.len(), t.artists.len()), (200, 8));
+        assert!(t.video_id.is_empty() && t.album.is_none() && t.explicit);
+        // A beat from a version that doesn't say how exact it is.
+        let b: Beat = serde_json::from_str(r#"{"id":"a","ms":1.0,"at":2}"#).unwrap();
+        assert_eq!(b.within, 0.0);
     }
 }
