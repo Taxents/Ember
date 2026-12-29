@@ -1,6 +1,7 @@
 //! Audio: HTTP stream → demux → decode → resample → ring → EQ → device.
 
 pub mod clock;
+pub mod ear;
 pub mod engine;
 pub mod eq;
 pub mod follow;

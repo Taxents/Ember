@@ -12,6 +12,7 @@ use crate::{App, PageKind, Route, Suggestion, Ui, stats, with};
 use music_core::service::Service;
 use music_core::yt::model::*;
 use slint::ComponentHandle;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 /// Songs listed.
@@ -431,40 +432,54 @@ fn yours(log: &stats::Log, typed: &str) -> Vec<Track> {
     }
     let words: Vec<&str> = typed.split(' ').collect();
     let (whole, part) = words.split_at(words.len() - 1);
-    let mut plays: HashMap<usize, u32> = HashMap::new();
-    for p in &log.plays {
-        *plays.entry(p.song).or_default() += 1;
-    }
-    let mut found: Vec<(u32, usize)> = plays
-        .into_iter()
-        .filter(|&(i, _)| {
-            let s = &log.songs[i];
-            let title = plain(&s.title);
-            let mut all = title.clone();
-            for (a, _) in &s.artists {
-                all.push(' ');
-                all.push_str(&plain(a));
-            }
-            // It begins the title, or names the song and the artist in any order.
-            title.starts_with(&typed)
-                || title.split(' ').any(|w| w == words[0])
-                    && whole.iter().all(|w| all.split(' ').any(|x| x == *w))
-                    && all.split(' ').any(|x| x.starts_with(part[0]))
-        })
-        .map(|(i, n)| (n, i))
+    let fits = |s: &stats::Song| {
+        let title = plain(&s.title);
+        let mut all = title.clone();
+        for (a, _) in &s.artists {
+            all.push(' ');
+            all.push_str(&plain(a));
+        }
+        // It begins the title, or names the song and the artist in any order.
+        title.starts_with(&typed)
+            || title.split(' ').any(|w| w == words[0])
+                && whole.iter().all(|w| all.split(' ').any(|x| x == *w))
+                && all.split(' ').any(|x| x.starts_with(part[0]))
+    };
+    // The same song from two services (or two albums) is one, played as often as both.
+    let keys: Vec<Option<String>> = log
+        .songs
+        .iter()
+        .map(|s| fits(s).then(|| stats::song_key(s)))
         .collect();
-    found.sort_by_key(|&(n, i)| (std::cmp::Reverse(n), i));
-    let mut out: Vec<Track> = Vec::new();
-    for (_, i) in found {
-        let t = log.songs[i].track();
-        if !out.iter().any(|o| same_song(o, &t)) {
-            out.push(t);
+    let mut plays = vec![0; log.songs.len()];
+    let mut total: HashMap<&str, u32> = HashMap::new();
+    for p in &log.plays {
+        if let Some(k) = &keys[p.song] {
+            plays[p.song] += 1;
+            *total.entry(k).or_default() += 1;
+        }
+    }
+    let mut found: Vec<(&str, u32, usize)> = keys
+        .iter()
+        .enumerate()
+        .filter_map(|(i, k)| Some((k.as_deref()?, i)))
+        .filter_map(|(k, i)| Some((k, *total.get(k)?, i)))
+        .collect();
+    // The service's own first among the same.
+    found.sort_by_key(|&(_, n, i)| {
+        let theirs = !log.own(&log.songs[i].id);
+        (Reverse(n), theirs, Reverse(plays[i]), i)
+    });
+    let mut out: Vec<(&str, Track)> = Vec::new();
+    for (k, _, i) in found {
+        if !out.iter().any(|(o, _)| *o == k) {
+            out.push((k, log.songs[i].track()));
         }
         if out.len() == YOURS {
             break;
         }
     }
-    out
+    out.into_iter().map(|(_, t)| t).collect()
 }
 
 fn same_song(a: &Track, b: &Track) -> bool {
@@ -475,11 +490,20 @@ fn same_song(a: &Track, b: &Track) -> bool {
 }
 
 /// The rows for what's typed: your songs, YouTube's searches, then what it names.
-fn rows(yours: Vec<Track>, words: Vec<String>, items: Vec<Item>) -> Vec<Suggested> {
+fn rows(mut yours: Vec<Track>, words: Vec<String>, items: Vec<Item>) -> Vec<Suggested> {
     let mut named: Vec<Item> = Vec::new();
     for i in items {
         let twice = match &i {
-            Item::Track(t) => yours.iter().any(|y| same_song(y, t)),
+            Item::Track(t) => match yours.iter_mut().find(|y| same_song(y, t)) {
+                Some(y) => {
+                    // Played on another service: this is it on the one in use.
+                    if Service::of(&y.video_id) != Service::of(&t.video_id) {
+                        *y = t.clone();
+                    }
+                    true
+                }
+                None => false,
+            },
             Item::Link(_) => true,
             _ => false,
         };
@@ -982,6 +1006,27 @@ mod tests {
         assert_eq!(first("i"), None, "one letter says nothing");
         assert_eq!(first(""), None);
         assert_eq!(first(" !"), None);
+    }
+
+    #[test]
+    fn a_song_played_on_two_services_is_suggested_once_from_this_one() {
+        let mut log = log(&[("Often", "The Weeknd", 9), ("Of Life", "Someone", 5)]);
+        log.add(&song("apple:song:1", "Often", "The Weeknd", 0), 99, 60);
+        log.add(&song("apple:song:2", "Of Life", "Someone", 0), 100, 60);
+        let ids = |log: &stats::Log| -> Vec<String> {
+            yours(log, "of").into_iter().map(|t| t.video_id).collect()
+        };
+        assert!(ids(&log).iter().all(|id| !id.starts_with("apple:")));
+        log.service = Service::Apple;
+        assert_eq!(ids(&log), ["apple:song:1", "apple:song:2"]);
+        // One only played elsewhere gives way to the service's own, once it answers.
+        let there = song("apple:song:3", "Earned It", "The Weeknd", 0);
+        let r = rows(
+            vec![song("yt", "Earned It", "The Weeknd", 0)],
+            Vec::new(),
+            vec![Item::Track(there.clone())],
+        );
+        assert_eq!(r, [Suggested::Item(Box::new(Item::Track(there)))]);
     }
 
     #[test]

@@ -30,9 +30,12 @@
 //!
 //! [`Player::follower`]: music_core::player::Player::follower
 
+use crate::ear;
+use crate::output::Output;
 use crate::{App, Ui, with};
 use music_core::audio::Event;
-use music_core::audio::follow::{Fix, Follow};
+use music_core::audio::ear::Run;
+use music_core::audio::follow::{Fix, Follow, JUMP_MS};
 use music_core::player::Repeat;
 use music_core::radio::{self, relay};
 use music_core::service::Service;
@@ -54,6 +57,8 @@ const BEAT_BURST: u32 = 10;
 /// Marks a [`Beat`] among the raw frames, where a station's epoch would be. Versions from before
 /// beats take it for a station they don't have and ignore it.
 const BEAT: u64 = u64::MAX;
+/// Marks what the host heard ([`Run`]) among the raw frames, the same way.
+const EAR: u64 = u64::MAX - 1;
 /// This close to a song's end nothing is put right: the next start does.
 const NEAR_END_MS: f64 = 3000.0;
 /// Songs a listener on another service finds ahead of time, from the current one.
@@ -68,9 +73,13 @@ const MAX_NAMED: usize = 100;
 const NAMED_CHUNK: usize = 4;
 /// How far ahead a listener that is far off starts again.
 const REALIGN_LEAD_MS: f64 = 400.0;
+/// Closer than this it isn't moved while the sound may soon tell better how far.
+const WAITS_MS: f64 = 50.0;
 /// Someone joining prepares the song this far ahead of the host.
 const JOIN_LEAD_MS: f64 = 4000.0;
 const MAX_JOIN_LEAD_MS: f64 = 16_000.0;
+/// …and this far when that was too short: by then it has the song and only moves in it.
+const AGAIN_LEAD_MS: f64 = 2500.0;
 /// The least time between saying when to start and starting.
 const START_MARGIN: Duration = Duration::from_millis(250);
 /// The most a listener's round trip adds to that: a slower one is started late and catches up
@@ -174,6 +183,9 @@ pub enum Up {
         offset_us: u64,
     },
     Request(Ask),
+    /// Playing another copy of the songs: send what you hear, to compare. Only to a host whose
+    /// beats say it can ([`Beat::ear`]).
+    Ear,
 }
 
 /// Where the host is: `ms` into `id` is heard at `at` (host clock, µs).
@@ -185,6 +197,9 @@ struct Beat {
     /// How exactly the host knows that (ms).
     #[serde(default)]
     within: f64,
+    /// The host can say what it hears, when asked.
+    #[serde(default)]
+    ear: bool,
 }
 
 impl Beat {
@@ -370,6 +385,8 @@ struct Member {
     issued: Option<u64>,
     /// How far ahead it gets a song ready when it joins; more after each time too short.
     lead: f64,
+    /// It wants to know what the host hears.
+    ear: bool,
     /// When it last had itself started again.
     resynced: Option<Instant>,
     /// What it may still ask for.
@@ -441,6 +458,8 @@ pub struct Hosting {
     finding: VecDeque<Finding>,
     find_busy: bool,
     finds: u64,
+    /// What this computer plays, while a listener wants it.
+    ear: Option<ear::Own>,
 }
 
 pub struct Listening {
@@ -474,6 +493,10 @@ pub struct Listening {
     lost: Option<Instant>,
     /// When the next song starts, to end one that runs longer here.
     ends: Option<Instant>,
+    /// The start being prepared is due this much after the host's: this copy begins later.
+    after: Duration,
+    /// Comparing what's heard here with what the host hears, once a song isn't the same.
+    both: Option<ear::Both>,
 }
 
 pub enum Session {
@@ -489,6 +512,28 @@ fn us_of(t: Instant) -> u64 {
     } else {
         us.saturating_sub((now - t).as_micros() as u64)
     }
+}
+
+/// `t`, `ms` sooner.
+fn earlier(t: Instant, ms: f64) -> Instant {
+    let by = Duration::from_secs_f64(ms.abs() / 1000.0);
+    if ms > 0.0 {
+        t.checked_sub(by).unwrap_or(t)
+    } else {
+        t + by
+    }
+}
+
+/// `id`, playing `behind` ms behind the host's `b` (heard here at `at`), goes to where that is.
+fn step(engine: &Output, id: &str, b: &Beat, at: Instant, behind: f64) {
+    if behind.abs() <= JUMP_MS {
+        log::info!("together: {behind:.1} ms behind, moving into step");
+        return engine.nudge(behind);
+    }
+    let ms = t_at(at, b.ms)(Instant::now()) + REALIGN_LEAD_MS;
+    let when = at + Duration::from_secs_f64((ms.floor() - b.ms).max(0.0) / 1000.0);
+    log::info!("together: {behind:.0} ms behind, starting again in step");
+    engine.realign(id, ms as u64, when);
 }
 
 /// Where a song is at any time, given that it is at `ms` at `at`.
@@ -802,6 +847,7 @@ impl App {
             finding: VecDeque::new(),
             find_busy: false,
             finds: 0,
+            ear: None,
         })));
         self.together_copy_code(&code);
         self.together_copied();
@@ -846,6 +892,8 @@ impl App {
             cue: None,
             lost: None,
             ends: None,
+            after: Duration::ZERO,
+            both: None,
         })));
         self.together_status("");
         self.show_together();
@@ -863,11 +911,17 @@ impl App {
                 // Carry on playing as before.
                 self.player.engine.set_synced(false);
             }
+            // Never got in: what plays here has nothing to do with it.
+            Session::Listening(l) if !l.connected => {}
             Session::Listening(_) => {
                 relay::clear_relays();
+                let at = self.player.engine.position().map_or(0, |p| p.ms);
                 self.player.engine.stop();
                 self.player.engine.set_synced(false);
                 self.player.follower = false;
+                self.keep_heard();
+                // Stopped where it was: playing goes on from there.
+                self.resume_at = Some(at);
                 self.queue_changed();
                 self.show_now_playing(false);
             }
@@ -878,6 +932,16 @@ impl App {
             .spawn(move || drop(s));
         self.together_status(why);
         self.show_together();
+    }
+
+    /// The host's queue is this app's own now: what can't be played here goes.
+    fn keep_heard(&mut self) {
+        let service = self.client.service();
+        let (ids, at) = self.player.up_next();
+        let here = |id: &&&str| shared(service, id);
+        let before = ids.iter().take(at).filter(here).count();
+        let ids = ids.iter().filter(here).map(|id| id.to_string()).collect();
+        self.player.restore(ids, before);
     }
 
     pub(crate) fn together_resync(&mut self) {
@@ -1001,6 +1065,7 @@ impl App {
                     synced: false,
                     issued: None,
                     lead: JOIN_LEAD_MS,
+                    ear: false,
                     resynced: None,
                     asks: Allowance::new(Instant::now()),
                 });
@@ -1010,6 +1075,9 @@ impl App {
             }
             HostEvent::Left { peer } => {
                 h.members.retain(|m| m.peer != peer);
+                if !h.members.iter().any(|m| m.ear) {
+                    h.ear = None;
+                }
                 h.joins.retain(|_, (p, _)| *p != peer);
                 if let Some(b) = &mut h.barrier {
                     b.waiting.remove(&peer);
@@ -1038,6 +1106,7 @@ impl App {
                             log::info!("together: {} asked to resync too soon", m.name);
                             return;
                         }
+                        log::info!("together: {} asked to resync", m.name);
                         m.resynced = Some(Instant::now());
                         self.bring_in(peer);
                     }
@@ -1069,6 +1138,10 @@ impl App {
                             m.name,
                             offset_us / 1000
                         );
+                    }
+                    Up::Ear => {
+                        m.ear = true;
+                        h.ear.get_or_insert_with(|| ear::Own::new(us_of));
                     }
                     Up::Request(r) => {
                         if !m.asks.take(Instant::now()) {
@@ -1149,11 +1222,18 @@ impl App {
             // They took too long: again, further ahead.
             log::info!("together: join too slow, again");
             if let Some(m) = h.members.iter_mut().find(|m| m.peer == peer) {
-                m.lead = (m.lead * 1.6).min(MAX_JOIN_LEAD_MS);
+                m.lead = if m.lead == JOIN_LEAD_MS {
+                    AGAIN_LEAD_MS
+                } else {
+                    (m.lead * 1.6).min(MAX_JOIN_LEAD_MS)
+                };
             }
             return self.bring_in(peer);
         }
         h.link.send(peer, &Down::Start { seq, at: us_of(at) });
+        if let Some(m) = h.members.iter_mut().find(|m| m.peer == peer) {
+            m.lead = JOIN_LEAD_MS;
+        }
         // Their first beats come once they have started.
         h.beats = 0;
     }
@@ -1224,9 +1304,25 @@ impl App {
                 self.try_start();
                 self.time_next();
                 self.beat();
+                self.send_heard();
             }
             Some(Session::Listening(_)) => self.listener_tick(),
             None => self.together_timer.stop(),
+        }
+    }
+
+    /// Tells those with other copies of the songs what is heard here.
+    fn send_heard(&mut self) {
+        let Some(Session::Hosting(h)) = &mut self.together else {
+            return;
+        };
+        let Some(ear) = &h.ear else { return };
+        for run in ear.take() {
+            let mut f = EAR.to_le_bytes().to_vec();
+            f.extend(run.pack());
+            for m in h.members.iter().filter(|m| m.ear) {
+                h.link.send_raw(m.peer, &f);
+            }
         }
     }
 
@@ -1250,12 +1346,13 @@ impl App {
             ms: t.ms,
             at: us_of(t.at),
             within: self.player.engine.exact(),
+            ear: true,
         };
         h.link.broadcast_raw(&beat.frame());
     }
 
     /// Listening: the host is at `b`; back into step with it if we aren't.
-    fn follow_beat(&mut self, b: Beat) {
+    fn follow_beat(&mut self, mut b: Beat) {
         let Some(Session::Listening(l)) = &mut self.together else {
             return;
         };
@@ -1271,23 +1368,43 @@ impl App {
             return l.follow.reset();
         }
         let at = together::to_instant(at);
+        if t.id != b.id {
+            if l.both.is_none() && b.ear {
+                l.both = Some(ear::Both::new(us_of));
+                l.link.send(&Up::Ear);
+            }
+            if let Some(both) = &mut l.both {
+                if engine.nudging() {
+                    both.moved();
+                } else {
+                    both.said(&b.id, &t.id, b.ms - t.ms_at(at));
+                    if both.look().is_some() {
+                        // Put right at once, not once enough beats say so.
+                        l.follow.reset();
+                        b.ms += ear::shift(&b.id, &t.id);
+                        let behind = b.ms - t.ms_at(at);
+                        if behind.abs() > engine.exact() {
+                            both.moved();
+                            step(engine, &t.id, &b, at, behind);
+                        }
+                        return;
+                    }
+                }
+            }
+            b.ms += ear::shift(&b.id, &t.id);
+            let near = (b.ms - t.ms_at(at)).abs() < WAITS_MS;
+            if near && l.both.as_ref().is_some_and(ear::Both::soon) {
+                return l.follow.reset();
+            }
+        }
         let behind = b.ms - t.ms_at(at);
         l.follow.within(engine.exact().max(b.within));
         match l.follow.measured(behind, engine.nudging(), Instant::now()) {
             None => {}
             // A station can't be started from anywhere: it catches up in jumps.
-            Some(Fix::Restart) if !radio::is_station(&b.id) => {
-                let host = t_at(at, b.ms);
-                let ms = host(Instant::now()) + REALIGN_LEAD_MS;
-                let when = at + Duration::from_secs_f64((ms.floor() - b.ms).max(0.0) / 1000.0);
-                log::info!("together: {behind:.0} ms behind, starting again in step");
-                engine.realign(&t.id, ms as u64, when);
-            }
-            Some(Fix::Restart) => engine.nudge(behind),
-            Some(Fix::Move(ms)) => {
-                log::info!("together: {ms:.1} ms behind, moving into step");
-                engine.nudge(ms);
-            }
+            Some(Fix::Restart) if radio::is_station(&b.id) => engine.nudge(behind),
+            Some(Fix::Restart) => step(engine, &t.id, &b, at, behind),
+            Some(Fix::Move(ms)) => step(engine, &t.id, &b, at, ms),
         }
     }
 
@@ -1639,6 +1756,9 @@ impl App {
                 l.host = host_name;
                 // Whatever played here stops; the host's queue shows instead.
                 self.player.engine.stop();
+                // Nor does its place matter: the host's song would be sent there as it starts, and
+                // wait for a start that never comes.
+                self.resume_at = None;
                 self.player.engine.set_synced(true);
                 self.player.follower = true;
                 self.together_timer_on();
@@ -1651,6 +1771,8 @@ impl App {
                 l.reconnecting = true;
                 l.start = None;
                 l.prepared = None;
+                // The host knows nothing of it when it's back.
+                l.both = None;
                 self.show_together();
             }
             GuestEvent::ClockReady => {
@@ -1662,6 +1784,15 @@ impl App {
             GuestEvent::Raw(bytes) => {
                 if let Some(b) = Beat::parse(&bytes) {
                     return self.follow_beat(b);
+                }
+                if let Some(heard) = bytes.strip_prefix(&EAR.to_le_bytes()) {
+                    if let (Some(both), Some(mut run)) = (&mut l.both, Run::unpack(heard))
+                        && let Some(at) = l.link.host_to_local_us(run.at)
+                    {
+                        run.at = at;
+                        both.host(&run);
+                    }
+                    return;
                 }
                 if bytes.len() >= 8
                     && let Some((epoch, relay)) = &l.relay
@@ -1782,6 +1913,10 @@ impl App {
         {
             l.start = None;
             l.prepared = None;
+            let t = t + l.after;
+            if let Some(both) = &mut l.both {
+                both.moved();
+            }
             if t < Instant::now() {
                 log::warn!(
                     "together: start came {} ms late",
@@ -1930,7 +2065,10 @@ impl App {
         match heard_as(&l.mine, service, &id) {
             Heard::Here(own) => {
                 l.cue = None;
-                self.player.engine.cue(&own, ms, None);
+                let ms = ms as f64 + ear::shift(&id, &own);
+                l.after = Duration::from_secs_f64((-ms).max(0.0) / 1000.0);
+                log::info!("together: {own} for {id}, from {ms:.0} ms");
+                self.player.engine.cue(&own, ms.max(0.0) as u64, None);
             }
             Heard::Wait => {
                 // The song before is over for everyone.
@@ -1958,7 +2096,13 @@ impl App {
             return;
         };
         let (engine, now) = (&self.player.engine, Instant::now());
-        match heard_as(&l.mine, service, id) {
+        let heard = heard_as(&l.mine, service, id);
+        // Where the start of this copy is due.
+        let t = match &heard {
+            Heard::Here(own) => earlier(t, ear::shift(id, own)),
+            _ => t,
+        };
+        match heard {
             Heard::Here(own) if engine.timing().is_some() && engine.current(&own) => {
                 l.next = None;
                 l.ends = engine.own().then_some(t);
@@ -2241,6 +2385,7 @@ mod tests {
             ms: 61_234.567,
             at: 987_654_321,
             within: 15.0,
+            ear: true,
         };
         let f = b.frame();
         assert_eq!(Beat::parse(&f), Some(b));

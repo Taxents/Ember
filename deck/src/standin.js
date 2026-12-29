@@ -2,18 +2,31 @@
 // element, and the delays of a real player.
 (() => {
   const nap = (a, b) => new Promise((r) => setTimeout(r, a + Math.random() * (b - a)));
-  const LONG = { a: 40, b: 40, short: 14, longer: 15.2, extra: 30, real: 200 };
+  const LONG = { a: 40, b: 40, short: 14, longer: 15.2, extra: 30, real: 200, tune: 60, tune2: 60 };
   const made = {};
   const wav = (name) => {
     if (made[name]) return made[name];
+    if (name === 'real' && window.REAL) return (made[name] = window.REAL);
     const hz = 8000, n = hz * (LONG[name] || 40), v = new DataView(new ArrayBuffer(44 + n * 2));
     const s = (o, t) => [...t].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
     s(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); s(8, 'WAVEfmt '); v.setUint32(16, 16, true);
     v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, hz, true); v.setUint32(28, hz * 2, true);
     v.setUint16(32, 2, true); v.setUint16(34, 16, true); s(36, 'data'); v.setUint32(40, n * 2, true);
     for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, Math.sin((i * 60 * 2 * Math.PI) / hz) * 650, true);
+    if (name.startsWith('tune')) tune(v, hz, n, name === 'tune2' ? 0.18 : 0);
     return (made[name] = URL.createObjectURL(new Blob([v], { type: 'audio/wav' })));
   };
+  // Something like music: notes at odd times, the same every time; `after` s later in the song.
+  function tune(v, hz, n, after) {
+    let seed = 7;
+    const any = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 2 ** 32;
+    const s = new Float32Array(n);
+    for (let at = after * hz; at < n; at += (0.08 + any() * 0.35) * hz) {
+      const f = (60 + any() * 1500) * 2 * Math.PI / hz, loud = 2000 + any() * 8000, from = Math.floor(at);
+      for (let i = 0; i < hz / 2 && from + i < n; i++) s[from + i] += loud * Math.exp((-i * 14) / hz) * Math.sin(i * f);
+    }
+    for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, Math.max(-32000, Math.min(32000, s[i])), true);
+  }
   const el = document.createElement('audio');
   const inPage = () => document.documentElement.append(el);
 

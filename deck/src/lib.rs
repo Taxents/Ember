@@ -2,7 +2,7 @@
 //! to theirs (they never reach Ember's own engine), so it is kept as small and as short-lived as
 //! can be: started for the first song, and ended after a while of silence.
 
-mod meter;
+pub mod meter;
 mod timed;
 
 use music_core::audio::{EqSettings, Event, Position};

@@ -209,6 +209,18 @@ impl App {
     /// Fetches the tracks of an album, playlist or artist (their radio, or shuffle), or a
     /// song's radio, then plays or queues them.
     pub(crate) fn play_item(&mut self, item: Item, mode: Mode) {
+        if self.elsewhere(&item) {
+            if matches!(mode, Mode::Play | Mode::Shuffle) {
+                self.play_seq += 1;
+            }
+            let seq = self.play_seq;
+            return self.here(item, move |a, i| {
+                // Queueing adds up; playing is only for the latest click.
+                if matches!(mode, Mode::Next | Mode::Queue) || a.play_seq == seq {
+                    a.play_item(i, mode);
+                }
+            });
+        }
         if let (Item::Track(t), Mode::Play) = (&item, mode) {
             return self.autoplay_from(t.clone(), None);
         }
@@ -265,6 +277,18 @@ impl App {
     /// queue after it, from `chip` (else "All").
     pub(crate) fn autoplay_from(&mut self, t: Track, chip: Option<(usize, WatchRef)>) {
         self.play_seq += 1;
+        let t = Item::Track(t);
+        if self.elsewhere(&t) {
+            let seq = self.play_seq;
+            return self.here(t, move |a, i| {
+                if let Item::Track(t) = i
+                    && a.play_seq == seq
+                {
+                    a.autoplay_from(t, chip);
+                }
+            });
+        }
+        let Item::Track(t) = t else { return };
         let id = t.video_id.clone();
         if self.player.current() != Some(id.as_str()) {
             self.play_list(vec![t], Some(0), Some(false));

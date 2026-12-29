@@ -128,13 +128,23 @@
     async load(id, ms) {
       const mine = ++turn, here = () => mine === turn;
       clearTimeout(retryTimer);
+      const S = MusicKit.PlaybackStates;
+      const has = open && queue[at()] === id && !!element()
+        && [S.playing, S.paused].includes(mk.playbackState) && time() * 1000 > 0;
       held = quiet = true; sound();
-      queue = [id]; announced = -1; goal = null; retries = 0;
+      queue = has ? queue.slice(0, at() + 1) : [id]; announced = -1; goal = null; retries = 0;
       open = false; wanted = true;
       const spoilt = new Promise((_, no) => { spoil = no; });
       const ready = (async () => {
-        loading = mk.setQueue({ ...songs([id]), startPlaying: false, startTime: ms / 1000 });
-        await loading;
+        if (has) {
+          // Already there: only its place changes. What came after it is due no more.
+          for (let n = mk.queue.length - 1; n > at(); n--) mk.queue.remove(n);
+          const el = element();
+          if (el) el.currentTime = ms / 1000;
+        } else {
+          loading = mk.setQueue({ ...songs([id]), startPlaying: false, startTime: ms / 1000 });
+          await loading;
+        }
         if (!here()) return;
         open = true;
         // Played for a moment, unheard: only then is everything there that a start needs.

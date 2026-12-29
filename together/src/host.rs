@@ -434,7 +434,9 @@ async fn serve_guest<Up: DeserializeOwned + Send + 'static>(
     let conn = match timeout(HANDSHAKE_TIMEOUT, inc).await {
         Ok(Ok(c)) => c,
         Ok(Err(e)) => {
-            log::info!("together: incoming connection failed: {e}");
+            // Mostly not a friend at all: a relay's late answer to the address checks, taken
+            // for someone new.
+            log::debug!("together: incoming connection failed: {e}");
             return;
         }
         Err(_) => return,

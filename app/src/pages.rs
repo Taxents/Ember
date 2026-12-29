@@ -3,11 +3,12 @@
 //! out as rows.
 
 use crate::search::{self, Heard};
-use crate::{Card, PageKind, Route, stats};
+use crate::{Card, PageKind, Route, here, stats};
 use music_core::Result;
 use music_core::lyrics::{self, Lyrics};
 use music_core::service::{Client, Service};
 use music_core::yt::model::*;
+use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -95,6 +96,10 @@ pub struct Loaded {
     pub more: Option<More>,
     /// Playlists: where the songs recommended under it come from (fetched after the page).
     pub suggest: Option<SuggestionsFrom>,
+    /// Opened by another service's id (from your history): the id it has on this one.
+    pub id: Option<String>,
+    /// It isn't on this service: what to say instead.
+    pub missing: Option<String>,
 }
 
 /// What a page shows, in short: a page fetched again is only laid out again when this differs.
@@ -252,8 +257,28 @@ pub fn route_for(r: &BrowseRef, title: &str) -> Route {
 /// Fetches a page (on a worker), with your edits on its songs. `hidden` playlists are left out
 /// of All playlists.
 /// `heard`: what you play, which search results go by.
-pub fn load(client: &Arc<Client>, r: &Route, hidden: &[String], heard: &Heard) -> Result<Loaded> {
-    let mut l = fetch(client, r, hidden, heard)?;
+/// `log`: what a page of another service's, from your history, is found by.
+pub fn load(
+    client: &Arc<Client>,
+    r: &Route,
+    hidden: &[String],
+    heard: &Heard,
+    log: &stats::Log,
+) -> Result<Loaded> {
+    let mut l = match here::page(client, log, r)? {
+        here::Page::Here => fetch(client, r, hidden, heard)?,
+        here::Page::At(id) => {
+            let r = Route { id, ..r.clone() };
+            Loaded {
+                id: Some(r.id.clone()),
+                ..fetch(client, &r, hidden, heard)?
+            }
+        }
+        here::Page::Missing => Loaded {
+            missing: Some(here::missing(&r.title, client.service())),
+            ..Default::default()
+        },
+    };
     crate::edits::apply_loaded(&mut l);
     Ok(l)
 }
@@ -539,20 +564,27 @@ pub fn artists(client: &Client, r: &Route, log: &stats::Log, logging: bool) -> R
 /// when it has one, else from the song of theirs you played most.
 fn stats_page(log: &stats::Log, period: stats::Period, now: u64, library: Option<&Feed>) -> Loaded {
     use stats::{duration, plays};
-    let pictures: std::collections::HashMap<&str, &[Thumb]> = library
+    let known: Vec<&ArtistCard> = library
         .into_iter()
         .flat_map(|f| f.shelves.iter().flat_map(|s| &s.items))
         .filter_map(|i| match i {
-            Item::Artist(a) if !a.thumbs.is_empty() => Some((a.id.as_str(), a.thumbs.as_slice())),
+            Item::Artist(a) if !a.thumbs.is_empty() => Some(a),
             _ => None,
         })
         .collect();
+    let by_id: HashMap<&str, &ArtistCard> = known.iter().map(|a| (a.id.as_str(), *a)).collect();
+    let by_name: HashMap<String, &ArtistCard> =
+        known.iter().map(|a| (stats::same(&a.name), *a)).collect();
     // Only artists with a page to open get a card.
     let artist = |t: &stats::Total, subtitle: String| -> Option<Item> {
         let id = t.id.clone()?;
-        let thumbs = match pictures.get(id.as_str()) {
-            Some(th) => th.to_vec(),
-            None => log.songs[t.top_song].thumbs(),
+        let mine = by_id.get(id.as_str()).or_else(|| {
+            // Heard on another service only, and in your library on this one.
+            (!log.own(&id)).then(|| by_name.get(&t.key)).flatten()
+        });
+        let (id, thumbs) = match mine {
+            Some(a) => (a.id.clone(), a.thumbs.clone()),
+            None => (id, log.songs[t.top_song].thumbs()),
         };
         Some(Item::Artist(ArtistCard {
             id,

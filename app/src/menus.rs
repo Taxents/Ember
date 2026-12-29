@@ -228,6 +228,12 @@ impl App {
                 let Some(t) = self.page_tracks.get(i).cloned() else {
                     return;
                 };
+                // One of yours from another service: what's done with it is done to this one's.
+                let item = Item::Track(t);
+                if self.elsewhere(&item) && !matches!(choice, "play" | "song" | "album") {
+                    return self.card_chosen(item, choice);
+                }
+                let Item::Track(t) = item else { return };
                 match choice {
                     "play" => self.play_page(row as i32),
                     "next" | "queue" => {
@@ -257,52 +263,7 @@ impl App {
                     _ => self.song_chosen(choice, t),
                 }
             }
-            MenuTarget::Card(item) => match choice {
-                "play" => self.play_item(*item, Mode::Play),
-                "shuffle" => self.play_item(*item, Mode::Shuffle),
-                "next" => self.play_item(*item, Mode::Next),
-                "queue" => self.play_item(*item, Mode::Queue),
-                "dislike" => {
-                    if let Item::Track(t) = *item {
-                        self.dislike(t);
-                    }
-                }
-                "like" | "unlike" => {
-                    if let Item::Track(t) = *item {
-                        let like = if choice == "like" {
-                            Like::Like
-                        } else {
-                            Like::Indifferent
-                        };
-                        self.set_like(&t.video_id, like);
-                    }
-                }
-                "hide" => self.not_interested(*item),
-                "save" | "unsave" => self.save_item(*item, choice == "save"),
-                "link" => self.copy_link(&item),
-                "song" => {
-                    if let Item::Track(t) = *item {
-                        self.open_song(&t);
-                    }
-                }
-                "album" => {
-                    if let Item::Track(t) = *item
-                        && let Some(a) = t.album
-                        && let Some(id) = a.id
-                    {
-                        self.navigate(Route {
-                            kind: PageKind::Album,
-                            id,
-                            title: a.name,
-                        });
-                    }
-                }
-                _ => {
-                    if let Item::Track(t) = *item {
-                        self.song_chosen(choice, t);
-                    }
-                }
-            },
+            MenuTarget::Card(item) => self.card_chosen(*item, choice),
             MenuTarget::Artists => {}
             MenuTarget::DeletePlaylist(id) if choice == "delete" => self.delete_playlist(id),
             MenuTarget::DeletePlaylist(_) => {}
@@ -399,6 +360,65 @@ impl App {
                 }
                 _ => {}
             },
+        }
+    }
+
+    /// A card's menu entry was chosen.
+    fn card_chosen(&mut self, item: Item, choice: &str) {
+        // Pages and playing look it up themselves.
+        let itself = matches!(
+            choice,
+            "play" | "shuffle" | "next" | "queue" | "song" | "album"
+        );
+        if !itself && self.elsewhere(&item) {
+            let choice = choice.to_string();
+            return self.here(item, move |a, i| a.card_chosen(i, &choice));
+        }
+        match choice {
+            "play" => self.play_item(item, Mode::Play),
+            "shuffle" => self.play_item(item, Mode::Shuffle),
+            "next" => self.play_item(item, Mode::Next),
+            "queue" => self.play_item(item, Mode::Queue),
+            "dislike" => {
+                if let Item::Track(t) = item {
+                    self.dislike(t);
+                }
+            }
+            "like" | "unlike" => {
+                if let Item::Track(t) = item {
+                    let like = if choice == "like" {
+                        Like::Like
+                    } else {
+                        Like::Indifferent
+                    };
+                    self.set_like(&t.video_id, like);
+                }
+            }
+            "hide" => self.not_interested(item),
+            "save" | "unsave" => self.save_item(item, choice == "save"),
+            "link" => self.copy_link(&item),
+            "song" => {
+                if let Item::Track(t) = item {
+                    self.open_song(&t);
+                }
+            }
+            "album" => {
+                if let Item::Track(t) = item
+                    && let Some(a) = t.album
+                    && let Some(id) = a.id
+                {
+                    self.navigate(Route {
+                        kind: PageKind::Album,
+                        id,
+                        title: a.name,
+                    });
+                }
+            }
+            _ => {
+                if let Item::Track(t) = item {
+                    self.song_chosen(choice, t);
+                }
+            }
         }
     }
 
@@ -521,6 +541,20 @@ impl App {
                 .map(|i| self.page_tracks[i].artists.clone()),
         };
         let artists = linked(&artists.unwrap_or_default());
+        let shown = self
+            .track_at(row.max(0) as usize)
+            .filter(|_| row >= 0 && artists.is_empty())
+            .map(|i| Item::Track(self.page_tracks[i].clone()));
+        if let Some(t) = shown.filter(|t| self.elsewhere(t)) {
+            let generation = self.generation;
+            return self.here(t, move |a, i| {
+                if let Item::Track(t) = i
+                    && a.generation == generation
+                {
+                    a.pick_artist(linked(&t.artists), at);
+                }
+            });
+        }
         if let Some(id) = song.filter(|id| {
             artists.is_empty() && Service::of(id) != Service::YouTube && !radio::is_station(id)
         }) {

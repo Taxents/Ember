@@ -144,7 +144,7 @@ impl App {
                     } else {
                         Default::default()
                     };
-                    pages::load(&client, &r, &hidden, &heard)
+                    pages::load(&client, &r, &hidden, &heard, &listens)
                 };
                 log::info!("page {:?} in {} ms", r.kind, t.elapsed().as_millis());
                 res
@@ -367,7 +367,13 @@ impl App {
         let mut page = g.get_page();
         page.loading = false;
         match res {
+            Ok(l) if l.missing.is_some() => page.error = l.missing.unwrap_or_default().into(),
             Ok(l) => {
+                // Looked up by name: from here on it's the page it was found to be.
+                if let Some(id) = l.id {
+                    page.id = id.clone().into();
+                    self.history[self.at].id = id;
+                }
                 let empty = l.tracks.is_empty() && l.blocks.is_empty() && l.grid.is_empty();
                 let suggest = l.suggest.clone().filter(|_| !empty);
                 if empty {

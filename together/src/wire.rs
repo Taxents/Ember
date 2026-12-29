@@ -151,11 +151,13 @@ fn le(b: &[u8]) -> u64 {
     u64::from_le_bytes(a)
 }
 
-/// How long to wait between clock pings, `since` the link came up: every 250 ms for the first
-/// 3 s (so the clock is ready quickly), then every second.
+/// How long to wait between clock pings, `since` the link came up: every 50 ms at first (nobody
+/// hears anything until the clock is ready), every 250 ms for 3 s, then every second.
 pub(crate) fn ping_every(since: std::time::Duration) -> std::time::Duration {
     use std::time::Duration;
-    if since < Duration::from_secs(3) {
+    if since < Duration::from_millis(600) {
+        Duration::from_millis(50)
+    } else if since < Duration::from_secs(3) {
         Duration::from_millis(250)
     } else {
         Duration::from_secs(1)

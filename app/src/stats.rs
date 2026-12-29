@@ -3,14 +3,20 @@
 //! folder, and the Artists page adds them up: who and what you play most, who's rising, who's
 //! fading. Live radio isn't logged.
 //!
+//! One history whatever the service: the same artist, song or album played on two of them adds up
+//! as one, told by name since each has ids of its own. What a total opens is the id on the service
+//! in use when that's known, else another's, looked up when it's clicked (see `here`).
+//!
 //! The file is JSON lines, only ever appended to: a song's details once (and again if they
 //! change), then one short line per play, `[unix time, video id, seconds heard]`. A year of
 //! heavy listening is a few hundred kB, read in a moment at start.
 
+use crate::import::title_of;
+use crate::search::plain;
 use music_core::service::Service;
 use music_core::yt::model::{Named, Thumb, Track};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const FILE: &str = "listens.jsonl";
 const DAY: u64 = 24 * 3600;
@@ -112,6 +118,8 @@ pub struct Log {
     pub songs: Vec<Song>,
     index: HashMap<String, usize>,
     pub plays: Vec<Play>,
+    /// The service in use, whose ids totals lead to where they can.
+    pub service: Service,
 }
 
 impl Log {
@@ -134,30 +142,25 @@ impl Log {
         log
     }
 
-    /// Only what was played on one service: another's ids lead nowhere on it.
-    pub fn only(self, service: Service) -> Log {
-        let mut log = Log::default();
-        let mut moved = HashMap::new();
-        for p in &self.plays {
-            let s = &self.songs[p.song];
-            if Service::of(&s.id) != service {
-                continue;
-            }
-            let song = *moved.entry(p.song).or_insert_with(|| log.put(s.clone()));
-            log.push(Play {
-                at: p.at,
-                song,
-                secs: p.secs,
-            });
+    /// An empty log, for `service`.
+    pub fn on(service: Service) -> Log {
+        Log {
+            service,
+            ..Log::default()
         }
-        log
     }
 
-    pub fn load() -> Log {
+    pub fn load(service: Service) -> Log {
         let path = music_core::paths::config_dir().join(FILE);
-        std::fs::read_to_string(path)
+        let log = std::fs::read_to_string(path)
             .map(|t| Log::parse(&t))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        Log { service, ..log }
+    }
+
+    /// Whether `id` is the service in use's own.
+    pub fn own(&self, id: &str) -> bool {
+        Service::of(id) == self.service
     }
 
     /// Adds a play, returning the lines that record it: the song's details first when they're
@@ -295,67 +298,115 @@ impl Period {
 /// An artist, song or album added up over some time.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Total {
-    /// What tells them apart: a browse id, else the name.
+    /// What tells them apart, on every service: the name, as `artist_key` and the others put it.
     pub key: String,
     pub name: String,
-    /// Browse id (artists, albums) or video id (songs).
+    /// Browse id (artists, albums) or video id (songs): the service in use's when it's known,
+    /// else another's.
     pub id: Option<String>,
     pub plays: u32,
     pub secs: u64,
     /// The song heard longest among these plays (an index into the log's songs), for a
-    /// picture.
+    /// picture. For a song, the one `id` names.
     pub top_song: usize,
     /// The first and last play counted.
     pub first: u64,
     pub last: u64,
 }
 
-fn artist_key(name: &str, id: &Option<String>) -> String {
-    id.clone()
-        .unwrap_or_else(|| format!("name:{}", name.to_lowercase()))
+/// A name however it's written ("Beyoncé", "BEYONCE"). One without letters stays as it is ("¥$").
+pub fn same(name: &str) -> String {
+    let p = plain(name);
+    if p.is_empty() {
+        name.trim().to_lowercase()
+    } else {
+        p
+    }
 }
+
+/// What a song or album leads to: its key, name and id.
+type Key = (String, String, Option<String>);
 
 /// Who a song counts for: each of its artists, in full.
-fn artists(s: &Song) -> Vec<(String, String, Option<String>)> {
-    s.artists
+fn artists(s: &Song) -> Vec<Key> {
+    let mut out: Vec<Key> = Vec::new();
+    for (name, id) in &s.artists {
+        let key = same(name);
+        if !out.iter().any(|a| a.0 == key) {
+            out.push((key, name.clone(), id.clone()));
+        }
+    }
+    out
+}
+
+/// The same song on any service: its title without what services add to it, and its first artist.
+pub fn song_key(s: &Song) -> String {
+    let by = s.artists.first().map(|a| same(&a.0)).unwrap_or_default();
+    format!("{}|{by}", same(title_of(&s.title)))
+}
+
+fn song_keys(s: &Song) -> Vec<Key> {
+    vec![(song_key(s), s.title.clone(), Some(s.id.clone()))]
+}
+
+/// An album's title as every service has it: Apple says in it what kind it is.
+pub fn album_title(name: &str) -> &str {
+    let cut = |end| name.strip_suffix(end);
+    cut(" - Single").or_else(|| cut(" - EP")).unwrap_or(name)
+}
+
+/// Each song's album, by the song's index. Albums of one title are the same when they share an id
+/// or an artist: a soundtrack's songs are all by someone else, and two albums called "Greatest
+/// Hits" aren't one.
+fn albums(log: &Log) -> Vec<Vec<Key>> {
+    #[derive(Default)]
+    struct Group {
+        ids: HashSet<String>,
+        by: HashSet<String>,
+    }
+    let by = |s: &Song| s.artists.first().map(|a| same(&a.0)).unwrap_or_default();
+    let mut titled: HashMap<String, Vec<Group>> = HashMap::new();
+    for s in &log.songs {
+        let Some((name, id)) = &s.album else { continue };
+        let groups = titled.entry(same(album_title(name))).or_default();
+        let mut all = Group::default();
+        all.by.insert(by(s));
+        all.ids.extend(id.clone());
+        groups.retain_mut(|g| {
+            let one = !g.by.is_disjoint(&all.by) || !g.ids.is_disjoint(&all.ids);
+            if one {
+                all.by.extend(g.by.drain());
+                all.ids.extend(g.ids.drain());
+            }
+            !one
+        });
+        groups.push(all);
+    }
+    let key = |s: &Song| {
+        let (name, id) = s.album.as_ref()?;
+        let title = same(album_title(name));
+        let at = titled[&title].iter().position(|g| g.by.contains(&by(s)))?;
+        let name = album_title(name).to_string();
+        Some((format!("{title}|{at}"), name, id.clone()))
+    };
+    log.songs
         .iter()
-        .map(|(name, id)| (artist_key(name, id), name.clone(), id.clone()))
+        .map(|s| key(s).into_iter().collect())
         .collect()
 }
 
-fn song_keys(s: &Song) -> Vec<(String, String, Option<String>)> {
-    vec![(s.id.clone(), s.title.clone(), Some(s.id.clone()))]
-}
-
-fn albums(s: &Song) -> Vec<(String, String, Option<String>)> {
-    s.album
-        .iter()
-        .map(|(name, id)| {
-            let by = s.artists.first().map(|a| a.0.as_str()).unwrap_or_default();
-            let key = id
-                .clone()
-                .unwrap_or_else(|| format!("name:{}|{}", name.to_lowercase(), by.to_lowercase()));
-            (key, name.clone(), id.clone())
-        })
-        .collect()
-}
-
-/// Plays from `since` until (not including) `until`, added up by `keys`, most heard first.
-fn sum(
-    log: &Log,
-    since: u64,
-    until: u64,
-    keys: impl Fn(&Song) -> Vec<(String, String, Option<String>)>,
-) -> Vec<Total> {
-    let mut totals: HashMap<String, Total> = HashMap::new();
-    // Per total, seconds per song, for its top song.
-    let mut by_song: HashMap<String, HashMap<usize, u64>> = HashMap::new();
+/// Plays from `since` until (not including) `until`, added up by each song's `keys` (by its
+/// index), most heard first.
+fn sum(log: &Log, since: u64, until: u64, keys: &[Vec<Key>]) -> Vec<Total> {
+    let mut totals: HashMap<&str, Total> = HashMap::new();
+    // Per total, seconds per song.
+    let mut by_song: HashMap<&str, HashMap<usize, u64>> = HashMap::new();
     for p in log.plays.iter().filter(|p| p.at >= since && p.at < until) {
-        for (key, name, id) in keys(&log.songs[p.song]) {
-            let t = totals.entry(key.clone()).or_insert_with(|| Total {
+        for (key, name, _) in &keys[p.song] {
+            let t = totals.entry(key).or_insert_with(|| Total {
                 key: key.clone(),
                 name: name.clone(),
-                id: id.clone(),
+                id: None,
                 plays: 0,
                 secs: 0,
                 top_song: p.song,
@@ -368,20 +419,43 @@ fn sum(
             t.last = t.last.max(p.at);
             // The name as last seen.
             if p.at >= t.last {
-                t.name = name;
+                t.name = name.clone();
             }
             *by_song.entry(key).or_default().entry(p.song).or_default() += u64::from(p.secs);
+        }
+    }
+    // What the service in use calls each, from any song of its own, heard in this time or not.
+    let mut own: HashMap<&str, &str> = HashMap::new();
+    for (key, _, id) in keys.iter().flatten() {
+        if let Some(id) = id.as_deref().filter(|id| log.own(id)) {
+            own.insert(key, id);
         }
     }
     let mut out: Vec<Total> = totals
         .into_values()
         .map(|mut t| {
-            if let Some(s) = by_song.get(&t.key) {
-                t.top_song = s
-                    .iter()
-                    .max_by_key(|&(&i, &secs)| (secs, std::cmp::Reverse(i)))
-                    .map_or(t.top_song, |(&i, _)| i);
+            let songs = &by_song[t.key.as_str()];
+            let most = |&(&i, &secs): &(&usize, &u64)| (secs, std::cmp::Reverse(i));
+            if let Some((&i, _)) = songs.iter().max_by_key(most) {
+                t.top_song = i;
             }
+            // The id of the most heard one that's the service's own, else that it has, else
+            // another service's.
+            let id = |i: usize| {
+                let k = keys[i].iter().find(|k| k.0 == t.key)?;
+                k.2.as_deref()
+            };
+            let heard = |ours: bool| {
+                songs
+                    .iter()
+                    .filter(|&(&i, _)| id(i).is_some_and(|id| !ours || log.own(id)))
+                    .max_by_key(most)
+                    .and_then(|(&i, _)| id(i))
+            };
+            t.id = heard(true)
+                .or_else(|| own.get(t.key.as_str()).copied())
+                .or_else(|| heard(false))
+                .map(str::to_string);
             t
         })
         .collect();
@@ -393,36 +467,56 @@ fn sum(
     out
 }
 
+/// The songs `keys` picks, each total standing for the song it names.
+fn sum_songs(log: &Log, since: u64, until: u64, keys: &[Vec<Key>]) -> Vec<Total> {
+    let mut out = sum(log, since, until, keys);
+    for t in &mut out {
+        if let Some(&i) = t.id.as_ref().and_then(|id| log.index.get(id)) {
+            t.top_song = i;
+        }
+    }
+    out
+}
+
 pub fn top_artists(log: &Log, since: u64, until: u64) -> Vec<Total> {
-    sum(log, since, until, artists)
+    let keys: Vec<_> = log.songs.iter().map(artists).collect();
+    sum(log, since, until, &keys)
 }
 
 pub fn top_songs(log: &Log, since: u64, until: u64) -> Vec<Total> {
-    sum(log, since, until, song_keys)
+    let keys: Vec<_> = log.songs.iter().map(song_keys).collect();
+    sum_songs(log, since, until, &keys)
 }
 
 pub fn top_albums(log: &Log, since: u64, until: u64) -> Vec<Total> {
-    sum(log, since, until, albums)
+    sum(log, since, until, &albums(log))
 }
 
 /// An artist's most heard songs from `since` on.
 pub fn songs_by(log: &Log, artist: &str, since: u64, until: u64) -> Vec<Total> {
-    sum(log, since, until, |s| {
-        if artists(s).iter().any(|a| a.0 == artist) {
+    let theirs = |s: &Song| {
+        if s.artists.iter().any(|a| same(&a.0) == artist) {
             song_keys(s)
         } else {
             Vec::new()
         }
-    })
+    };
+    let keys: Vec<_> = log.songs.iter().map(theirs).collect();
+    sum_songs(log, since, until, &keys)
 }
 
 /// When each artist was first heard, by key.
 pub fn first_heard(log: &Log) -> HashMap<String, u64> {
+    let keys: Vec<_> = log.songs.iter().map(artists).collect();
     let mut out: HashMap<String, u64> = HashMap::new();
     for p in &log.plays {
-        for (key, _, _) in artists(&log.songs[p.song]) {
-            let at = out.entry(key).or_insert(p.at);
-            *at = (*at).min(p.at);
+        for (key, _, _) in &keys[p.song] {
+            match out.get_mut(key) {
+                Some(at) => *at = (*at).min(p.at),
+                None => {
+                    out.insert(key.clone(), p.at);
+                }
+            }
         }
     }
     out
@@ -597,21 +691,107 @@ mod tests {
         }
     }
 
+    fn named(id: &str, title: &str, by: &[(&str, &str)], album: (&str, &str)) -> Track {
+        Track {
+            title: title.into(),
+            album: Some(Named {
+                name: album.0.into(),
+                id: Some(album.1.into()),
+            }),
+            ..track(id, by, None)
+        }
+    }
+
     #[test]
-    fn each_service_has_its_own_plays() {
+    fn plays_on_every_service_add_up() {
         let mut log = Log::default();
-        log.add(&track("a", &[("Ada", "UCada")], None), 1, 60);
-        log.add(
-            &track("spotify:track:b", &[("Bo", "spotify:artist:b")], None),
-            2,
-            60,
+        let yt = named(
+            "yt1",
+            "Starboy (feat. Daft Punk)",
+            &[("The Weeknd", "UCw"), ("Daft Punk", "UCd")],
+            ("Starboy", "MPREs"),
         );
-        log.add(&track("a", &[("Ada", "UCada")], None), 3, 60);
-        let yt = log.clone().only(Service::YouTube);
-        assert_eq!((yt.songs.len(), yt.plays.len()), (1, 2));
-        let sp = log.only(Service::Spotify);
-        assert_eq!(sp.songs[sp.plays[0].song].id, "spotify:track:b");
-        assert_eq!(sp.plays.len(), 1);
+        let ap = named(
+            "apple:song:1",
+            "Starboy",
+            &[("The Weeknd", "apple:artist:w")],
+            ("Starboy - Single", "apple:album:s"),
+        );
+        // Only ever heard on YouTube Music.
+        let old = named("yt2", "Often", &[("The Weeknd", "UCw")], ("Often", "MPREo"));
+        play(&mut log, &yt, 40, 5, 200);
+        play(&mut log, &old, 40, 9, 200);
+        play(&mut log, &ap, 1, 2, 200);
+        log.service = Service::Apple;
+
+        let a = top_artists(&log, 0, u64::MAX);
+        assert_eq!((a[0].name.as_str(), a[0].plays), ("The Weeknd", 16));
+        assert_eq!(a[0].id.as_deref(), Some("apple:artist:w"));
+        // Never heard on Apple Music: YouTube Music's, to be looked up.
+        assert_eq!(a[1].id.as_deref(), Some("UCd"));
+
+        let s = top_songs(&log, 0, u64::MAX);
+        assert_eq!((s[0].name.as_str(), s[0].plays), ("Often", 9));
+        assert_eq!(s[0].id.as_deref(), Some("yt2"));
+        assert_eq!((s[1].plays, s[1].id.as_deref()), (7, Some("apple:song:1")));
+        assert_eq!(log.songs[s[1].top_song].id, "apple:song:1");
+        // The service's own, even for a time it wasn't played there.
+        let before = top_songs(&log, 0, NOW - 30 * DAY);
+        assert_eq!(before[1].id.as_deref(), Some("apple:song:1"));
+        assert_eq!(songs_by(&log, &a[0].key, 0, u64::MAX).len(), 2);
+
+        let al = top_albums(&log, 0, u64::MAX);
+        assert_eq!((al[1].name.as_str(), al[1].plays), ("Starboy", 7));
+        assert_eq!(al[1].id.as_deref(), Some("apple:album:s"));
+
+        // Back on YouTube Music: its own again.
+        log.service = Service::YouTube;
+        assert_eq!(top_songs(&log, 0, u64::MAX)[1].id.as_deref(), Some("yt1"));
+        // Known for over a month, so not new, whatever they're played on now.
+        assert!(new_artists(&log, NOW).is_empty());
+    }
+
+    #[test]
+    fn albums_of_one_title_are_told_apart() {
+        let mut log = Log::default();
+        let one = |id: &str, by: &str, album: (&str, &str)| named(id, id, &[(by, "")], album);
+        // A soundtrack: one album, a different artist on every song.
+        play(&mut log, &one("a", "Justice", ("Film", "MPREf")), 1, 1, 100);
+        play(
+            &mut log,
+            &one("b", "Yung Lean", ("Film", "MPREf")),
+            1,
+            1,
+            100,
+        );
+        let there = one("apple:song:c", "Yung Lean", ("Film", "apple:album:f"));
+        play(&mut log, &there, 1, 1, 100);
+        play(
+            &mut log,
+            &one("d", "Queen", ("Greatest Hits", "MPREq")),
+            1,
+            1,
+            90,
+        );
+        play(
+            &mut log,
+            &one("e", "ABBA", ("Greatest Hits", "MPREa")),
+            1,
+            1,
+            80,
+        );
+        let al = top_albums(&log, 0, u64::MAX);
+        let got: Vec<_> = al.iter().map(|t| (t.name.as_str(), t.plays)).collect();
+        assert_eq!(
+            got,
+            [("Film", 3), ("Greatest Hits", 1), ("Greatest Hits", 1)]
+        );
+    }
+
+    #[test]
+    fn names_without_letters_stay_apart() {
+        assert_ne!(same("¥$"), same("!!!"));
+        assert_eq!(same("BEYONCÉ"), same("Beyonce"));
     }
 
     #[test]
@@ -683,8 +863,8 @@ mod tests {
         assert_eq!((top[0].plays, top[0].secs), (4, 700));
         assert_eq!(top[0].id.as_deref(), Some("UCada"));
         assert_eq!(log.songs[top[0].top_song].id, "a");
-        // An artist without an id is told apart by name, and has no page to open.
-        assert_eq!(top[1].key, "name:cy");
+        // An artist without an id has no page to open.
+        assert_eq!(top[1].key, "cy");
         assert_eq!(top[1].id, None);
 
         let all = top_artists(&log, Period::All.since(NOW), u64::MAX);
@@ -699,8 +879,8 @@ mod tests {
         assert_eq!(albums.len(), 1);
         assert_eq!((albums[0].name.as_str(), albums[0].plays), ("First", 4));
 
-        let by = songs_by(&log, "UCada", since, u64::MAX);
-        let ids: Vec<_> = by.iter().map(|t| t.key.as_str()).collect();
+        let by = songs_by(&log, "ada", since, u64::MAX);
+        let ids: Vec<_> = by.iter().filter_map(|t| t.id.as_deref()).collect();
         assert_eq!(ids, ["a", "b"]);
     }
 
@@ -711,7 +891,7 @@ mod tests {
         play(&mut log, &a, 3, 1, 100);
         play(&mut log, &a, 40, 1, 100);
         play(&mut log, &a, 1, 1, 100);
-        assert_eq!(first_heard(&log)["UCada"], NOW - 40 * DAY);
+        assert_eq!(first_heard(&log)["ada"], NOW - 40 * DAY);
     }
 
     #[test]

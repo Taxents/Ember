@@ -5,8 +5,10 @@
 mod account;
 mod albums;
 mod discord;
+mod ear;
 mod edits;
 mod genres;
+mod here;
 mod images;
 mod import;
 mod library;
@@ -735,7 +737,7 @@ fn wire(ui: &AppWindow) {
     });
     g.on_clear_history(|| {
         with(|a| {
-            a.listens = Arc::new(stats::Log::default());
+            a.listens = Arc::new(stats::Log::on(a.client.service()));
             stats::Log::clear();
             a.settings.recent_searches.clear();
             a.save_later();
@@ -1368,9 +1370,13 @@ mod logger {
     impl log::Log for FileLog {
         fn enabled(&self, m: &log::Metadata) -> bool {
             // Our own crates: the `ember` binary and `music_core`.
-            m.level() <= log::Level::Info
-                || m.target().starts_with("ember")
-                || m.target().starts_with("music")
+            // Of the network below Listen Along only what went wrong: it narrates every packet.
+            let quiet = ["iroh", "noq", "net", "portmapper", "swarm", "tracing"];
+            let most = match quiet.iter().any(|t| m.target().starts_with(t)) {
+                true => log::Level::Warn,
+                false => log::Level::Info,
+            };
+            m.level() <= most || m.target().starts_with("ember") || m.target().starts_with("music")
         }
         fn log(&self, r: &log::Record) {
             if !self.enabled(r.metadata()) {
@@ -1446,7 +1452,8 @@ mod live_tests {
                 id: q.into(),
                 title: q.into(),
             };
-            let l = pages::load(&client, &r, &[], &Default::default()).expect(q);
+            let l =
+                pages::load(&client, &r, &[], &Default::default(), &Default::default()).expect(q);
             let song = l.blocks.iter().find_map(|b| match b {
                 pages::Block::Tracks { tracks, .. } => tracks.first().cloned(),
                 _ => None,

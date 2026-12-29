@@ -87,7 +87,7 @@ const VERSIONS: [&str; 15] = [
 ];
 
 /// A title without what services add to it: guests, the film it's from, and "- Remastered 2011".
-fn title_of(t: &str) -> &str {
+pub(crate) fn title_of(t: &str) -> &str {
     let t = base(t);
     let l = t.to_ascii_lowercase();
     let from = ["(from ", "[from ", " - from "].iter();
@@ -268,18 +268,50 @@ fn look_up(client: &Client, mut want: Song) -> music_core::Result<(Song, Vec<Tra
 /// The same recording on the service signed in to (Listen Along, from someone on another one).
 /// Wrong is worse than missing here, and it must run alongside: only one just as long will do.
 pub(crate) fn elsewhere(client: &Client, t: &Track) -> music_core::Result<Option<Track>> {
-    let want = Song {
-        title: t.title.clone(),
-        artists: t.artists.iter().map(|a| a.name.clone()).collect(),
-        album: t.album.as_ref().map(|a| a.name.clone()).unwrap_or_default(),
-        duration_ms: t.duration_ms,
-        ..Default::default()
-    };
+    let want = wanted(t);
     if want.title.trim().is_empty() || want.artists.is_empty() {
         return Ok(None);
     }
     let (want, picks, _) = look_up(client, want)?;
     Ok(alike(&want, t.explicit, picks))
+}
+
+fn wanted(t: &Track) -> Song {
+    Song {
+        title: t.title.clone(),
+        artists: t.artists.iter().map(|a| a.name.clone()).collect(),
+        album: t.album.as_ref().map(|a| a.name.clone()).unwrap_or_default(),
+        duration_ms: t.duration_ms,
+        ..Default::default()
+    }
+}
+
+/// A song of yours from another service, to play on this one: that title by that artist, in that
+/// version. A music video runs longer than its song, so length only chooses among them.
+pub(crate) fn counterpart(client: &Client, t: &Track) -> music_core::Result<Option<Track>> {
+    let want = wanted(t);
+    if want.title.trim().is_empty() || want.artists.is_empty() {
+        return Ok(None);
+    }
+    let (want, picks, _) = look_up(client, want)?;
+    Ok(closest(want, picks))
+}
+
+fn closest(want: Song, picks: Vec<Track>) -> Option<Track> {
+    let length = want.duration_ms;
+    let any = Song {
+        duration_ms: None,
+        ..want
+    };
+    let apart = |t: &Track| match (length, t.duration_ms) {
+        (Some(a), Some(b)) => a.abs_diff(b),
+        _ => 0,
+    };
+    // The log doesn't say which was explicit; a clean one is the edit.
+    picks
+        .into_iter()
+        .filter(|t| score(&any, t).1)
+        .min_by_key(|t| (apart(t) > 4_000, !t.explicit, apart(t)))
 }
 
 /// The pick closest in length that surely is the song, the clean or explicit one as wanted.
@@ -877,6 +909,21 @@ mod tests {
         assert_eq!(id(all.clone(), false).as_deref(), Some("clean"));
         assert_eq!(id(all, true).as_deref(), Some("other"));
         assert_eq!(id(vec![live, long], false), None);
+    }
+
+    #[test]
+    fn a_song_of_yours_is_found_whatever_its_length() {
+        let w = want("Blinding Lights", "The Weeknd", 262);
+        let mut clean = track("clean", "Blinding Lights", "The Weeknd", 200);
+        let mut own = clean.clone();
+        own.video_id = "own".into();
+        own.explicit = true;
+        clean.explicit = false;
+        let live = track("live", "Blinding Lights (Live)", "The Weeknd", 262);
+        let cover = track("cover", "Blinding Lights", "Someone", 262);
+        let found = vec![live.clone(), cover.clone(), clean, own];
+        assert_eq!(closest(w.clone(), found).unwrap().video_id, "own");
+        assert!(closest(w, vec![live, cover]).is_none());
     }
 
     #[test]

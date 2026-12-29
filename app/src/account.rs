@@ -147,7 +147,7 @@ impl App {
     pub(crate) fn use_service(&mut self, s: Service) {
         self.client.use_service(s);
         self.settings.service = s;
-        self.listens = Arc::new(stats::Log::load().only(s));
+        self.listens = Arc::new(stats::Log::load(s));
         let can = s.can();
         let ui = self.ui();
         let g = ui.global::<Ui>();
