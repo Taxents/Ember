@@ -1,10 +1,6 @@
 //! The solver's browser on Windows: WebView2, unseen, on a thread of its own.
 
-#[path = "js.rs"]
-mod js;
-
-use super::Job;
-use js::{EJS_CORE_JS, EJS_LIB_JS, HARNESS_JS, WORKER_HARNESS_JS};
+use super::{Job, SOLVER_ORIGIN_URL, js};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -23,7 +19,6 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, Interface, PWSTR, w};
 
-const SOLVER_ORIGIN_URL: &str = "https://www.youtube.com/__ember_solver__";
 const WM_SOLVER_WAKE: u32 = WM_APP + 1;
 const WM_SOLVER_QUIT: u32 = WM_APP + 2;
 /// With nothing asked of it this long, the browser is suspended: it keeps what it has loaded but
@@ -250,13 +245,7 @@ fn run_thread_inner(
             )
             .map_err(|e| format!("webview2 resource handler: {e}"))?;
 
-        let worker_src = format!(
-            "{EJS_LIB_JS}\nvar require = function(n) {{ return (lib.lib || lib.default || lib)[n]; }};\n{EJS_CORE_JS}\n{WORKER_HARNESS_JS}"
-        );
-        let worker_src_json = serde_json::to_string(&worker_src).expect("json");
-        let bootstrap = format!(
-            "try {{\nwindow.__emberWorkerSrc = {worker_src_json};\n{HARNESS_JS}\n}} catch (e) {{ window.chrome.webview.postMessage(JSON.stringify({{ id: 0, ok: false, error: 'bootstrap: ' + (e && e.stack ? e.stack : String(e)) }})); }}"
-        );
+        let bootstrap = js::bootstrap();
         let injected = Rc::new(std::cell::Cell::new(false));
         let mut nav_token = 0i64;
         webview

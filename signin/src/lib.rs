@@ -7,9 +7,6 @@
 //! `renew` opens the same profile unseen and reads the cookies the browser renewed. A sign-in
 //! that doesn't finish, and `forget` (signing out), delete it.
 
-// Until its browser is there, some of this waits for one.
-#![cfg_attr(target_os = "macos", allow(dead_code))]
-
 pub mod solver;
 pub use solver::Solver;
 
@@ -20,8 +17,14 @@ mod system;
 #[path = "mac.rs"]
 mod system;
 
+const SIGN_IN_URL: &str = "https://accounts.google.com/ServiceLogin?service=youtube&passive=true\
+    &continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26app%3Ddesktop\
+    %26next%3Dhttps%253A%252F%252Fmusic.youtube.com%252F";
+const COOKIE_URL: &str = "https://music.youtube.com";
 /// The kept profile's folder in `profile_root`.
 const PROFILE: &str = "session";
+/// How long `renew` waits for YouTube before giving up.
+const RENEW_TIMEOUT_MS: u32 = 30_000;
 
 pub type Cookies = Vec<(String, String)>;
 
@@ -89,7 +92,7 @@ pub fn forget(profile_root: &std::path::Path) {
     let dir = profile_root.join(PROFILE);
     // The browser processes release the profile shortly after the window is gone.
     for _ in 0..25 {
-        if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
+        if system::delete(&dir) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -103,8 +106,17 @@ pub fn clean_up(profile_root: &std::path::Path) {
     if let Ok(old) = std::fs::read_dir(profile_root) {
         for e in old.flatten() {
             if e.file_name() != PROFILE {
-                let _ = std::fs::remove_dir_all(e.path());
+                system::delete(&e.path());
             }
         }
     }
+}
+
+/// Whether `uri` is an https page on youtube.com or one of its subdomains.
+fn is_youtube(uri: &str) -> bool {
+    let Some(rest) = uri.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    host == "youtube.com" || host.ends_with(".youtube.com")
 }

@@ -1,0 +1,15 @@
+[package]
+name = "webkit"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "The Mac's own browser for Ember's pages: sign-ins, the solver and the services' players"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+log = "0.4"
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"
+objc2-web-kit = "0.3"

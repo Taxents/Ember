@@ -2,9 +2,6 @@
 //! to theirs (they never reach Ember's own engine), so it is kept as small and as short-lived as
 //! can be: started for the first song, and ended after a while of silence.
 
-// Until its browser is there, much of this waits for one.
-#![cfg_attr(target_os = "macos", allow(dead_code))]
-
 pub mod meter;
 mod timed;
 
@@ -308,7 +305,7 @@ impl Deck {
         }
         // Its processes let go of the folder shortly after.
         for _ in 0..25 {
-            if std::fs::remove_dir_all(&self.inner.folder).is_ok() || !self.inner.folder.exists() {
+            if browser::delete(&self.inner.folder) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(200));

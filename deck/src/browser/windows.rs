@@ -49,6 +49,11 @@ thread_local! {
     static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
 }
 
+/// Deletes what a browser kept; `false` while it still holds on to it.
+pub fn delete(folder: &std::path::Path) -> bool {
+    std::fs::remove_dir_all(folder).is_ok() || !folder.exists()
+}
+
 /// Has the browser behind `hwnd` look at what it was told.
 pub fn wake(hwnd: isize) {
     // SAFETY: a stale window handle only makes this fail.

@@ -152,3 +152,14 @@ pub const HARNESS_JS: &str = r#"
   reply(0, true, 'ready', null);
 })();
 "#;
+
+/// What makes the page the solver, once it's there.
+pub fn bootstrap() -> String {
+    let worker_src = format!(
+        "{EJS_LIB_JS}\nvar require = function(n) {{ return (lib.lib || lib.default || lib)[n]; }};\n{EJS_CORE_JS}\n{WORKER_HARNESS_JS}"
+    );
+    let worker_src_json = serde_json::to_string(&worker_src).expect("json");
+    format!(
+        "try {{\nwindow.__emberWorkerSrc = {worker_src_json};\n{HARNESS_JS}\n}} catch (e) {{ window.chrome.webview.postMessage(JSON.stringify({{ id: 0, ok: false, error: 'bootstrap: ' + (e && e.stack ? e.stack : String(e)) }})); }}"
+    )
+}

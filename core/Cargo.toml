@@ -40,3 +40,8 @@ windows = { version = "0.62", features = [
 ] }
 # The `implement` macro (an IStream for Media Foundation) names this crate; already in the tree.
 windows-core = "0.62"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Sign-ins on disk: the Keychain keeps their key. Both are already in the tree.
+ring = "0.17"
+security-framework = "3"

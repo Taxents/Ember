@@ -1,6 +1,6 @@
 //! The sign-in window on Windows: WebView2.
 
-use crate::{Cookies, Error, Mode};
+use crate::{COOKIE_URL, Cookies, Error, Mode, RENEW_TIMEOUT_MS, SIGN_IN_URL, is_youtube};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -18,13 +18,6 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, Interface, PWSTR, w};
 
-const SIGN_IN_URL: &str = "https://accounts.google.com/ServiceLogin?service=youtube&passive=true\
-    &continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26app%3Ddesktop\
-    %26next%3Dhttps%253A%252F%252Fmusic.youtube.com%252F";
-const COOKIE_URL: &str = "https://music.youtube.com";
-/// How long `renew` waits for YouTube before giving up.
-const RENEW_TIMEOUT_MS: u32 = 30_000;
-
 impl From<windows::core::Error> for Error {
     fn from(e: windows::core::Error) -> Self {
         Error::WebView(e.to_string())
@@ -40,6 +33,11 @@ impl From<webview2_com::Error> for Error {
 thread_local! {
     /// The controller of this thread's sign-in window, for resizing.
     static CONTROLLER: RefCell<Option<ICoreWebView2Controller>> = const { RefCell::new(None) };
+}
+
+/// Deletes a profile's folder; `false` while its browser still holds it.
+pub(crate) fn delete(profile: &std::path::Path) -> bool {
+    std::fs::remove_dir_all(profile).is_ok() || !profile.exists()
 }
 
 pub(crate) fn run(profile_dir: &std::path::Path, mode: Mode) -> Result<Cookies, Error> {
@@ -187,15 +185,6 @@ pub(crate) fn run(profile_dir: &std::path::Path, mode: Mode) -> Result<Cookies, 
         Mode::SignIn => Error::Cancelled,
         Mode::Renew => Error::Unreachable,
     }))
-}
-
-/// Whether `uri` is an https page on youtube.com or one of its subdomains.
-fn is_youtube(uri: &str) -> bool {
-    let Some(rest) = uri.strip_prefix("https://") else {
-        return false;
-    };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    host == "youtube.com" || host.ends_with(".youtube.com")
 }
 
 unsafe fn read_cookies(list: &ICoreWebView2CookieList) -> windows::core::Result<Cookies> {

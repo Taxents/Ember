@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
+mod js;
 #[cfg(windows)]
 #[path = "solver/windows.rs"]
 mod system;
@@ -19,6 +20,8 @@ mod system;
 #[path = "solver/mac.rs"]
 mod system;
 
+/// Its page: YouTube's own origin, with nothing asked of YouTube and no policy against `eval`.
+const SOLVER_ORIGIN_URL: &str = "https://www.youtube.com/__ember_solver__";
 const SOLVER_PROFILE: &str = "solver";
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 struct Job {
