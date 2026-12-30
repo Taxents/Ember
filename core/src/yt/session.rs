@@ -106,6 +106,7 @@ impl Session {
     }
 }
 
+#[cfg(windows)]
 pub(crate) mod dpapi {
     use crate::{Error, Result};
     use windows::Win32::Foundation::{HLOCAL, LocalFree};
@@ -164,5 +165,24 @@ pub(crate) mod dpapi {
         let blob = protect(b"secret").unwrap();
         assert_ne!(&blob[..], b"secret");
         assert_eq!(unprotect(&blob).unwrap(), b"secret");
+    }
+}
+
+/// The Mac's place for this is its Keychain; not there yet. Until it is, a sign-in lasts as long
+/// as Ember runs: it's never written down as it is.
+#[cfg(target_os = "macos")]
+pub(crate) mod dpapi {
+    use crate::{Error, Result};
+
+    fn missing() -> Error {
+        Error::Unavailable("sign-ins can't be kept on the Mac yet".into())
+    }
+
+    pub fn protect(_: &[u8]) -> Result<Vec<u8>> {
+        Err(missing())
+    }
+
+    pub fn unprotect(_: &[u8]) -> Result<Vec<u8>> {
+        Err(missing())
     }
 }

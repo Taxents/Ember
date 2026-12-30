@@ -19,6 +19,12 @@ mod menus;
 mod nav;
 mod output;
 mod pages;
+#[cfg(windows)]
+#[path = "win.rs"]
+mod platform;
+#[cfg(target_os = "macos")]
+#[path = "mac.rs"]
+mod platform;
 mod playback;
 mod queue_view;
 mod radio;
@@ -33,7 +39,6 @@ mod suggest;
 mod toast;
 mod update;
 mod video;
-mod win;
 mod workers;
 
 use images::Images;
@@ -45,6 +50,7 @@ use music_core::yt::model::*;
 use music_core::yt::{self, Resolver, Session};
 use output::Output;
 use pages::{Block, Extra, HeroPlay, Loaded, More};
+use platform::Remote;
 use settings::{SavedQueue, Settings};
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::cell::{Cell, RefCell};
@@ -53,8 +59,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use win::Remote;
-use windows::Win32::Foundation::HWND;
 
 slint::include_modules!();
 
@@ -146,14 +150,14 @@ struct Autoplay {
 
 struct App {
     ui: slint::Weak<AppWindow>,
-    hwnd: Option<HWND>,
+    hwnd: Option<platform::Window>,
     client: Arc<Client>,
     /// The services other than YouTube Music, for signing in to them.
     spotify: Arc<spotify::Spotify>,
     apple: Arc<apple::Apple>,
     signing_in: account::SigningIn,
     player: Player<Output>,
-    media: Option<win::Media>,
+    media: Option<platform::Media>,
     settings: Settings,
     images: Images,
     /// Everything we know about tracks in the queue, by video id.
@@ -371,15 +375,15 @@ fn main() {
         let _ = slint::invoke_from_event_loop(|| {
             // Outside `with`: showing the window sends it messages at once.
             if let Some(h) = with(|a| a.hwnd).flatten() {
-                win::show_window(h);
+                platform::show_window(h);
             }
         });
     };
-    if !win::only_one(restarted, show) {
+    if !platform::only_one(restarted, show) {
         return;
     }
     logger::init();
-    win::dpi_aware();
+    platform::dpi_aware();
     log::info!("starting {}", env!("CARGO_PKG_VERSION"));
     let settings = Settings::load();
     let youtube = Arc::new(yt::Client::from_disk());
@@ -623,11 +627,11 @@ fn wire(ui: &AppWindow) {
     g.on_copy_redirect(|| {
         with(|a| {
             if let Some(h) = a.hwnd {
-                win::copy_text(h, spotify::REDIRECT);
+                platform::copy_text(h, spotify::REDIRECT);
             }
         });
     });
-    g.on_open_spotify_dashboard(|| win::open_url(spotify::DASHBOARD));
+    g.on_open_spotify_dashboard(|| platform::open_url(spotify::DASHBOARD));
     g.on_context(|what, row, id, at| {
         with(|a| a.context(&what, row.max(0) as usize, id.to_string(), at));
     });
@@ -745,9 +749,7 @@ fn wire(ui: &AppWindow) {
         });
     });
     g.on_open_data_folder(|| {
-        let _ = std::process::Command::new("explorer.exe")
-            .arg(music_core::paths::config_dir())
-            .spawn();
+        platform::open_folder(&music_core::paths::config_dir());
     });
     g.on_create_playlist(|name| {
         with(|a| a.create_playlist(name.to_string()));
@@ -1066,7 +1068,7 @@ impl App {
     }
 
     fn attach_window(&mut self) {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use raw_window_handle::HasWindowHandle;
         let ui = self.ui();
         // The shortcuts (F11 and the rest) have the keys from the start; focus given before the
         // window existed doesn't hold.
@@ -1075,23 +1077,23 @@ impl App {
         let Ok(h) = handle.window_handle() else {
             return;
         };
-        let RawWindowHandle::Win32(h) = h.as_raw() else {
+        let Some(hwnd) = platform::window_of(h.as_raw()) else {
             return;
         };
-        let hwnd = HWND(h.hwnd.get() as _);
         self.hwnd = Some(hwnd);
         log::info!("window {:#x}", hwnd.0 as usize);
-        win::dark_title_bar(hwnd);
+        platform::dark_title_bar(hwnd);
         // Where it was, or (a first start, or an older version's size only) where Windows put
         // it, moved and shrunk to fit the screen.
-        if let Some((x, y, w, h, maximized)) = self.settings.place.or_else(|| win::placement(hwnd))
+        if let Some((x, y, w, h, maximized)) =
+            self.settings.place.or_else(|| platform::placement(hwnd))
         {
-            win::place(hwnd, x, y, w, h, maximized);
+            platform::place(hwnd, x, y, w, h, maximized);
         }
-        win::install(hwnd, |r| {
+        platform::install(hwnd, |r| {
             with(|a| a.remote(r));
         });
-        match win::Media::new(hwnd) {
+        match platform::Media::new(hwnd) {
             Ok(m) => self.media = Some(m),
             Err(e) => log::warn!("media controls unavailable: {e}"),
         }
@@ -1108,7 +1110,7 @@ impl App {
         let size = self.ui().window().size().to_logical(self.scale());
         self.settings.window = (size.width, size.height);
         if let Some(h) = self.hwnd
-            && let Some(p) = win::placement(h)
+            && let Some(p) = platform::placement(h)
         {
             self.settings.place = Some(p);
         }
@@ -1209,7 +1211,7 @@ impl App {
         c.logo = Image::default();
         g.set_collection(c);
         // Let the renderer release its textures first.
-        Timer::single_shot(Duration::from_millis(300), win::trim_working_set);
+        Timer::single_shot(Duration::from_millis(300), platform::trim_working_set);
     }
 
     fn restore(&mut self) {

@@ -1033,7 +1033,7 @@ impl App {
                 m.status(if np.active { Some(playing) } else { None });
             }
             if let Some(h) = self.hwnd {
-                win::taskbar_playing(h, playing);
+                platform::taskbar_playing(h, playing);
             }
             if !playing {
                 self.save_queue();

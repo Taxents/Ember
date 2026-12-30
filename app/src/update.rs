@@ -61,7 +61,8 @@ pub enum Status {
     DownloadFailed(String),
     /// The check failed (offline, GitHub unreachable).
     Failed,
-    /// Development builds aren't installed, so they don't update.
+    /// Development builds aren't installed, so they don't update. Nor does a Mac yet: what a
+    /// release holds for this is Windows' `ember.exe`.
     Off,
 }
 
@@ -84,7 +85,7 @@ pub fn check(report: &dyn Fn(Status)) -> Status {
         report(s.clone());
         s
     };
-    if cfg!(debug_assertions) {
+    if cfg!(debug_assertions) || !cfg!(windows) {
         return done(Status::Off);
     }
     report(Status::Checking);

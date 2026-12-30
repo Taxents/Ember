@@ -38,7 +38,7 @@ impl Pool {
             std::thread::Builder::new()
                 .name(format!("{name}-{i}"))
                 .spawn(move || {
-                    crate::win::below_normal_priority();
+                    crate::platform::below_normal_priority();
                     loop {
                         let job = {
                             let mut jobs = q.jobs.lock().unwrap();

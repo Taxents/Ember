@@ -7,7 +7,7 @@
 //! into slow, musical light (see [`Light`]). Lyrics are the window's own (`lyric_view`), shown
 //! word by word.
 
-use crate::{App, StageLight, StageLook, Theme, Ui, image_loaded, images, win, with, workers};
+use crate::{App, StageLight, StageLook, Theme, Ui, image_loaded, images, platform, with, workers};
 use image::RgbaImage;
 use slint::{
     Color, ComponentHandle, Image, Model, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode,
@@ -35,7 +35,7 @@ const TUNGSTEN: [f32; 3] = [233.0 / 255.0, 161.0 / 255.0, 95.0 / 255.0];
 #[derive(Default)]
 pub struct Stage {
     /// The window as it was before it became the stage; `Some` while on stage.
-    windowed: Option<win::Windowed>,
+    windowed: Option<platform::Windowed>,
     /// The cover the look is for (or being made for); empty is Ember's own light. Songs of one
     /// album share a cover and keep their light.
     look_for: Option<String>,
@@ -96,7 +96,7 @@ struct Made {
 impl App {
     /// The window opens: the room's lamps, and Ember's own light until a song's is made.
     pub(crate) fn room_start(&mut self) {
-        self.stage.reduced = win::reduced_motion();
+        self.stage.reduced = platform::reduced_motion();
         let ui = self.ui();
         let g = ui.global::<Ui>();
         g.set_reduced_motion(self.stage.reduced);
@@ -121,11 +121,11 @@ impl App {
         let Some(d) = self.stage_target(h) else {
             return;
         };
-        let Some(w) = win::enter_stage(h, d.work) else {
+        let Some(w) = platform::enter_stage(h, d.work) else {
             return;
         };
         self.stage.windowed = Some(w);
-        self.stage.reduced = win::reduced_motion();
+        self.stage.reduced = platform::reduced_motion();
         self.stage.hz = d.hz;
         // Started again by the meter, at this display's pace.
         self.stage.frame.stop();
@@ -134,7 +134,7 @@ impl App {
         let g = ui.global::<Ui>();
         g.set_stage_open(true);
         self.images.on_stage(true);
-        g.set_stage_displays(win::displays().len() > 1);
+        g.set_stage_displays(platform::displays().len() > 1);
         g.set_reduced_motion(self.stage.reduced);
         // Lyrics are wanted from here on, as when the panel shows them.
         self.lyrics_opened = true;
@@ -150,7 +150,7 @@ impl App {
         self.stage.refit.stop();
         self.stage_hold();
         if let Some(h) = self.hwnd {
-            win::leave_stage(h, &w);
+            platform::leave_stage(h, &w);
         }
         log::info!("stage off");
         let ui = self.ui();
@@ -164,21 +164,21 @@ impl App {
     }
 
     /// The display the stage goes on: the one the window is on.
-    fn stage_target(&self, h: windows::Win32::Foundation::HWND) -> Option<win::Display> {
-        win::display_of_window(h)
+    fn stage_target(&self, h: platform::Window) -> Option<platform::Display> {
+        platform::display_of_window(h)
     }
 
     pub(crate) fn stage_next_display(&mut self) {
         let (Some(h), true) = (self.hwnd, self.stage.open()) else {
             return;
         };
-        let all = win::displays();
-        let here = win::display_of_window(h)
+        let all = platform::displays();
+        let here = platform::display_of_window(h)
             .map(|d| d.name)
             .unwrap_or_default();
         let at = all.iter().position(|d| d.name == here).unwrap_or(0);
         if let Some(d) = all.get((at + 1) % all.len().max(1)) {
-            win::fit_stage(h, d.work);
+            platform::fit_stage(h, d.work);
             // Moving between displays of different scale resizes the window once more.
             self.stage_displays_changed();
         }
@@ -203,11 +203,11 @@ impl App {
         let (Some(h), true, false) = (self.hwnd, self.stage.open(), self.minimized) else {
             return;
         };
-        let Some(d) = win::display_of_window(h) else {
+        let Some(d) = platform::display_of_window(h) else {
             return;
         };
-        if win::window_rect(h) != Some(d.work) {
-            win::fit_stage(h, d.work);
+        if platform::window_rect(h) != Some(d.work) {
+            platform::fit_stage(h, d.work);
         }
         if self.stage.hz != d.hz {
             self.stage.hz = d.hz;
@@ -218,7 +218,7 @@ impl App {
         }
         self.ui()
             .global::<Ui>()
-            .set_stage_displays(win::displays().len() > 1);
+            .set_stage_displays(platform::displays().len() > 1);
         // A display of another scale wants the artwork at another size.
         self.stage_song();
     }
@@ -478,7 +478,7 @@ impl App {
         if now == c.map(|x| (x.clamp(0.0, 1.0) * 255.0).round() / 255.0) {
             return;
         }
-        if win::reduced_motion() {
+        if platform::reduced_motion() {
             self.accent.timer.stop();
             self.show_accent(c);
             return;

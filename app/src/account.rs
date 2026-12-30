@@ -73,7 +73,7 @@ impl App {
         std::thread::spawn(move || {
             let r = match to {
                 Service::YouTube => youtube(&client, &cancel),
-                Service::Spotify => spotify.sign_in(&used, &win::open_url, &cancel),
+                Service::Spotify => spotify.sign_in(&used, &platform::open_url, &cancel),
                 Service::Apple => apple.sign_in(&|| cancel.is_cancelled()),
             };
             let _ = slint::invoke_from_event_loop(move || {

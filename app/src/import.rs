@@ -349,7 +349,7 @@ impl App {
         let ui = self.ui();
         let g = ui.global::<Ui>();
         if g.get_import_stage() == 0 {
-            let copied = self.hwnd.and_then(win::paste_text).unwrap_or_default();
+            let copied = self.hwnd.and_then(platform::paste_text).unwrap_or_default();
             let copied = copied.trim();
             let link = import::link(copied).is_some() || copied.contains("open.spotify.com/track/");
             g.set_import_text(if link { copied.into() } else { "".into() });
@@ -396,7 +396,8 @@ impl App {
         let owner = hwnd.0 as isize;
         // The file window runs its own message loop: never on this thread, mid-callback.
         std::thread::spawn(move || {
-            let Some(path) = win::pick_file(owner, "Playlists", "*.csv;*.tsv;*.txt;*.m3u;*.m3u8")
+            let Some(path) =
+                platform::pick_file(owner, "Playlists", "*.csv;*.tsv;*.txt;*.m3u;*.m3u8")
             else {
                 return;
             };
