@@ -20,3 +20,6 @@
 # The release signing key: never commit it.
 ember.key
 *.key
+
+# Built by tools/mac.
+/out/
