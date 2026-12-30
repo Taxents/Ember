@@ -1,5 +1,6 @@
 //! Tries the browsers of a Mac for real, without the rest of Ember (muted):
 //!   cargo run -p deck --example live -- youtube [video id…]
+//!   cargo run -p deck --example live -- video [video id [height]]    its picture, a few of them saved
 //!   cargo run -p deck --example live -- sign-in     signs in to YouTube Music, then renews that
 //!   cargo run -p deck --example live -- standins    both players' pages, with stand-in players
 //!   cargo run -p deck --example live -- sdks        what the real players say to a made-up sign-in
@@ -28,7 +29,8 @@ mod mac {
     struct Log;
     impl log::Log for Log {
         fn enabled(&self, m: &log::Metadata) -> bool {
-            m.level() <= log::Level::Debug && m.target().starts_with("webkit")
+            m.level() <= log::Level::Debug
+                && (m.target().starts_with("webkit") || m.target().starts_with("music_core"))
                 || m.level() <= log::Level::Info
         }
         fn log(&self, r: &log::Record) {
@@ -77,6 +79,10 @@ mod mac {
         let args: Vec<String> = std::env::args().skip(1).collect();
         webkit::try_out(move || match args.first().map(String::as_str) {
             Some("youtube") => youtube(&args[1..]),
+            Some("video") => video(
+                args.get(1).map_or("fJ9rUzIMcZQ", String::as_str),
+                args.get(2).and_then(|h| h.parse().ok()).unwrap_or(720),
+            ),
             Some("sign-in") => sign_in(),
             Some("standins") => {
                 // Beside each other, to be done sooner.
@@ -88,7 +94,7 @@ mod mac {
                 sdk("apple");
                 sdk("spotify");
             }
-            _ => println!("youtube | sign-in | standins | sdks"),
+            _ => println!("youtube | video | sign-in | standins | sdks"),
         })
     }
 
@@ -151,6 +157,76 @@ mod mac {
             );
         }
         e.stop();
+    }
+
+    fn video(id: &str, height: u32) {
+        use music_core::video::{Note, VideoPlayer};
+        let solver = Arc::new(Js(signin::Solver::new(dir())));
+        let resolver = Arc::new(Resolver::new().with_solver(solver));
+        let e = Engine::new(resolver.clone(), Arc::new(None_)).expect("a sound device");
+        e.set_volume(0.0);
+        e.play(id);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let clock = e.clock();
+        let mut last = 0;
+        let v = VideoPlayer::start(id.into(), height, resolver, e.clock(), move |n| match n {
+            Note::Frame(f) => {
+                let at = clock.position().map_or(0, |p| p.ms) as i64;
+                // One in every 5 s of it, as a picture to look at.
+                if f.ms / 5_000 != last {
+                    last = f.ms / 5_000;
+                    let size = f.rgba.len() as u32 + 54;
+                    let mut b = b"BM".to_vec();
+                    for v in [size, 0, 54, 40, f.width, f.height.wrapping_neg(), 0x20_0001] {
+                        b.extend(v.to_le_bytes());
+                    }
+                    b.extend([0; 24]);
+                    b.extend(
+                        f.rgba
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .flat_map(|p| [p[2], p[1], p[0], 255]),
+                    );
+                    std::fs::write(dir().join(format!("frame-{}s.bmp", last * 5)), b).unwrap();
+                }
+                let _ = tx.send(Ok((f.ms as i64, at - f.ms as i64)));
+            }
+            Note::Failed(e) => {
+                let _ = tx.send(Err(e.to_string()));
+            }
+        });
+        for (what, seek) in [
+            ("from the start", None),
+            ("at 1:00", Some(60_000)),
+            ("back at 0:30", Some(30_000)),
+        ] {
+            if let Some(ms) = seek {
+                e.seek(ms);
+            }
+            let first = rx
+                .recv_timeout(Duration::from_secs(20))
+                .expect("no picture in 20 s");
+            first.expect("no picture");
+            let began = Instant::now();
+            let mut got = Vec::new();
+            while began.elapsed() < Duration::from_secs(8) {
+                if let Ok(n) = rx.recv_timeout(Duration::from_millis(200)) {
+                    got.push(n.expect("no picture"));
+                }
+            }
+            let settled = &got[got.len().min(10)..];
+            let ordered = settled.windows(2).all(|w| w[0].0 < w[1].0);
+            let mut late: Vec<_> = settled.iter().map(|g| g.1).collect();
+            late.sort_unstable();
+            println!(
+                "{what}: {} pictures, in order {ordered}, late by {:?} ms (middle, worst)",
+                got.len(),
+                late.get(late.len() / 2).zip(late.last()),
+            );
+            assert!(got.len() > 80 && ordered, "it doesn't run");
+        }
+        drop(v);
     }
 
     fn sign_in() {

@@ -559,7 +559,7 @@ component StageControls inherits Rectangle {
             IconButton {
                 accent: root.tint;
                 icon: Ui.volume <= 0.001 ? "mute" : "volume";
-                tooltip: Ui.volume <= 0.001 ? "Unmute (Ctrl+M)" : "Mute (Ctrl+M)";
+                tooltip: (Ui.volume <= 0.001 ? "Unmute" : "Mute") + (Platform.os == OperatingSystemType.macos ? " (⇧⌘M)" : " (Ctrl+M)");
                 x: (parent.width - self.width) / 2;
                 size: 28px;
                 icon-size: 17px;

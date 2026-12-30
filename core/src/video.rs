@@ -3,7 +3,7 @@
 //! The sound of a music video always comes from the audio engine, like any song. This only
 //! shows its picture: a video-only H.264 stream (see `Resolver::resolve_video`) decoded by
 //! Media Foundation (hardware through D3D11 when there is a GPU, else Windows' software
-//! decoder), each frame handed over when the engine's position reaches its timestamp.
+//! decoder), or on a Mac by VideoToolbox, each frame handed over when the engine's position reaches its timestamp.
 //!
 //! The stream is fetched by the same `HttpStream` as audio (Media Foundation's own HTTP source
 //! stalls on YouTube's URLs) and handed to Media Foundation as an `IStream`. YouTube's DASH MP4s
@@ -29,6 +29,8 @@ use std::time::Duration;
 mod windows;
 #[cfg(windows)]
 use windows as system;
+#[cfg(target_os = "macos")]
+mod fmp4;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
@@ -252,16 +254,15 @@ fn run(
 
 /// What `mp4_head` finds in the first track: its edit list's box (where its type is) and how
 /// far into the media the presentation starts.
-#[cfg_attr(target_os = "macos", allow(dead_code))] // Until its decoder is there.
 #[derive(Default, Debug)]
 struct Head {
+    #[cfg_attr(target_os = "macos", allow(dead_code))] // Only Media Foundation minds it.
     edts: Option<u64>,
     media_time: i64,
     timescale: u64,
     in_trak: bool,
 }
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 impl Head {
     fn offset_ms(&self) -> i64 {
         if self.timescale > 0 && self.media_time > 0 {
@@ -275,7 +276,6 @@ impl Head {
 
 /// Reads an MP4's `moov` for its first track's edit list and media timescale. A failure to
 /// read the stream comes back as the stream's own error; anything else is a format error.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn mp4_head(r: &mut (impl Read + Seek)) -> Result<Head> {
     let err = |e: std::io::Error| match e.get_ref().and_then(|i| i.downcast_ref::<Error>()) {
         Some(inner) => inner.clone(),
@@ -289,7 +289,6 @@ fn mp4_head(r: &mut (impl Read + Seek)) -> Result<Head> {
 
 /// Boxes in `start..end` at `depth` (0 = file), following moov > trak > edts > elst and
 /// moov > trak > mdia > mdhd. Stops after `moov`.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn walk(
     r: &mut (impl Read + Seek),
     start: u64,

@@ -1112,6 +1112,25 @@ impl App {
             Remote::Restored => self.restore(),
             Remote::Seek(ms) => self.seek(ms),
             Remote::Displays => self.stage_displays_changed(),
+            #[cfg(target_os = "macos")]
+            Remote::Settings => {
+                let g = self.ui().global::<Ui>().get_signed_in();
+                if g && !self.stage.open() {
+                    self.navigate(crate::Route {
+                        kind: PageKind::Settings,
+                        title: "Settings".into(),
+                        id: String::new(),
+                    });
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Remote::FullScreen => {
+                let ui = self.ui();
+                let g = ui.global::<Ui>();
+                if g.get_signed_in() && (self.stage.open() || g.get_np().active) {
+                    self.stage_toggle();
+                }
+            }
         }
     }
 }

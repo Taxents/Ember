@@ -405,7 +405,7 @@ export component NowPlayingBar inherits Rectangle {
             width: 32px;
             IconButton {
                 icon: "expand";
-                tooltip: "Full screen (F11)";
+                tooltip: Platform.os == OperatingSystemType.macos ? "Full screen (⌃⌘F)" : "Full screen (F11)";
                 enabled: Ui.np.active;
                 icon-size: 17px;
                 clicked => {
@@ -422,7 +422,7 @@ export component NowPlayingBar inherits Rectangle {
             width: 28px;
             IconButton {
                 icon: Ui.volume <= 0.001 ? "mute" : "volume";
-                tooltip: Ui.volume <= 0.001 ? "Unmute (Ctrl+M)" : "Mute (Ctrl+M)";
+                tooltip: (Ui.volume <= 0.001 ? "Unmute" : "Mute") + (Platform.os == OperatingSystemType.macos ? " (⇧⌘M)" : " (Ctrl+M)");
                 x: (parent.width - self.width) / 2;
                 size: 28px;
                 icon-size: 17px;

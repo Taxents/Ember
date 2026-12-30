@@ -47,6 +47,16 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+webkit = { path = "../webkit" }
+# What Slint draws its windows with, for one setting Slint itself doesn't pass on.
+i-slint-backend-winit = { version = "=1.18.1", default-features = false }
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"
+objc2-media-player = "0.3"
+
 [build-dependencies]
 slint-build = "=1.18.1"
 winresource = "0.1"

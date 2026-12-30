@@ -45,3 +45,8 @@ windows-core = "0.62"
 # Sign-ins on disk: the Keychain keeps their key. Both are already in the tree.
 ring = "0.17"
 security-framework = "3"
+# Music-video pictures: VideoToolbox.
+objc2-core-foundation = "0.3"
+objc2-core-media = "0.3"
+objc2-core-video = "0.3"
+objc2-video-toolbox = "0.3"
