@@ -1,6 +1,6 @@
 //! The browser on a Mac: WebKit, in a window that's only seen while signing in.
 
-use crate::{Do, IDLE, Inner, curve, timed, with_op};
+use crate::{Do, IDLE, Inner, curve, meter, timed, with_op};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -89,6 +89,8 @@ pub fn run(
 
     let mut idle: Option<Instant> = None;
     let mut expect: Option<Instant> = None;
+    // Held for as long as it measures.
+    let mut _measured = None;
     loop {
         let next = idle.into_iter().chain(expect).min();
         let what = match next {
@@ -102,7 +104,15 @@ pub fn run(
                 view.show(on);
             }
             Ok(Do::Expect) => expect = Some(Instant::now() + POPUP),
-            Ok(Do::Meter(_)) => {}
+            Ok(Do::Meter(on)) => {
+                _measured = None;
+                if on {
+                    let me = inner.clone();
+                    // Its sound comes from a process of WebKit's that counts as Ember's.
+                    let of = std::process::id();
+                    _measured = Some(meter::run(of, move |l| me.heard(n, l)));
+                }
+            }
             Ok(Do::Idle(on)) => idle = on.then(|| Instant::now() + IDLE),
             Ok(Do::Quit) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {

@@ -1,6 +1,8 @@
 //! Tries the browsers of a Mac for real, without the rest of Ember (muted):
 //!   cargo run -p deck --example live -- youtube [video id…]
 //!   cargo run -p deck --example live -- video [video id [height]]    its picture, a few of them saved
+//!   cargo run -p deck --example live -- tap         hears a page of its own hum, very softly (the
+//!                                                  system asks first, and only an app: bundle it)
 //!   cargo run -p deck --example live -- sign-in     signs in to YouTube Music, then renews that
 //!   cargo run -p deck --example live -- standins    both players' pages, with stand-in players
 //!   cargo run -p deck --example live -- sdks        what the real players say to a made-up sign-in
@@ -83,6 +85,7 @@ mod mac {
                 args.get(1).map_or("fJ9rUzIMcZQ", String::as_str),
                 args.get(2).and_then(|h| h.parse().ok()).unwrap_or(720),
             ),
+            Some("tap") => tap(),
             Some("sign-in") => sign_in(),
             Some("standins") => {
                 // Beside each other, to be done sooner.
@@ -94,7 +97,7 @@ mod mac {
                 sdk("apple");
                 sdk("spotify");
             }
-            _ => println!("youtube | video | sign-in | standins | sdks"),
+            _ => println!("youtube | video | tap | sign-in | standins | sdks"),
         })
     }
 
@@ -227,6 +230,42 @@ mod mac {
             assert!(got.len() > 80 && ordered, "it doesn't run");
         }
         drop(v);
+    }
+
+    fn tap() {
+        let v = webkit::View::new(
+            webkit::Options {
+                profile: dir().join("try-tap"),
+                title: "tap".into(),
+                size: (300.0, 200.0),
+                ours: true,
+            },
+            |_, _| {},
+        );
+        v.show_page(
+            "https://ember.invalid/",
+            "<script>const c = new AudioContext(), o = c.createOscillator(), g = c.createGain(); \
+             g.gain.value = 0.01; o.frequency.value = 100; o.connect(g).connect(c.destination); \
+             o.start(); c.resume();</script>"
+                .into(),
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let on = deck::meter::run(std::process::id(), move |l| {
+            let _ = tx.send(l);
+        });
+        std::thread::sleep(Duration::from_secs(12));
+        drop(on);
+        let all: Vec<_> = rx.try_iter().collect();
+        let loud = all.iter().filter(|l| l[0] > 0.001).count();
+        let said = format!(
+            "{} pieces heard, {loud} with the hum; the last: {:?}",
+            all.len(),
+            all.last()
+        );
+        println!("{said}");
+        let _ = std::fs::write(dir().join("tap.txt"), said);
+        drop(v);
+        webkit::forget(&dir().join("try-tap"));
     }
 
     fn sign_in() {
