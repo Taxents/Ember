@@ -1,6 +1,6 @@
 # Ember
 
-Free optimized music player for Windows
+Free optimized music player for Windows and Mac
 
 ![Home](docs/screenshots/home.webp)
 
@@ -31,4 +31,6 @@ Listen Along with friends, perfectly in sync
 
 ## Download
 
-Get EmberSetup.exe from the [latest release](https://github.com/Taxents/Ember/releases/latest). It updates itself after that.
+**Windows:** get EmberSetup.exe from the [latest release](https://github.com/Taxents/Ember/releases/latest). It updates itself after that.
+
+**Mac** (Apple silicon, macOS 14.2 or later): get Ember.dmg from the same place and drag Ember to Applications. It isn't notarized by Apple, so the first time macOS refuses to open it: go to System Settings › Privacy & Security, scroll down and choose **Open Anyway**. After that it opens as usual and updates itself.
