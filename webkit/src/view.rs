@@ -3,8 +3,8 @@
 use crate::{on_main, store};
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::runtime::{AnyObject, Bool, ProtocolObject, Sel};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSBackingStoreType, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
@@ -318,6 +318,18 @@ fn make(id: u64, o: Options, heard: Heard, mtm: MainThreadMarker) -> Browser {
         p.setJavaScriptCanOpenWindowsAutomatically(true);
         // Unseen isn't idle.
         p.setInactiveSchedulingPolicy(WKInactiveSchedulingPolicy::None);
+        // Nor may its timers slow down to one a second, as they do in a page out of sight: songs
+        // start by them. There's no public word for it, so it's asked for only where it's known.
+        for s in [
+            sel!(_setHiddenPageDOMTimerThrottlingEnabled:),
+            sel!(_setHiddenPageDOMTimerThrottlingAutoIncreases:),
+        ] {
+            if p.respondsToSelector(s) {
+                let set: unsafe extern "C-unwind" fn(*const AnyObject, Sel, Bool) =
+                    std::mem::transmute(objc2::ffi::objc_msgSend as unsafe extern "C-unwind" fn());
+                set(Retained::as_ptr(&p).cast(), s, Bool::NO);
+            }
+        }
         if o.ours {
             let c = cfg.userContentController();
             c.addScriptMessageHandler_name(

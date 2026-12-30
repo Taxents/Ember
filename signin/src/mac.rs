@@ -8,8 +8,7 @@ use webkit::{Event, Options, View};
 
 /// Deletes a profile: its folder, and what WebKit keeps for it.
 pub(crate) fn delete(profile: &Path) -> bool {
-    webkit::forget(profile);
-    true
+    webkit::forget(profile)
 }
 
 enum News {

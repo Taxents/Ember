@@ -16,8 +16,7 @@ pub fn wake(_: isize) {}
 
 /// Deletes what a browser kept.
 pub fn delete(folder: &std::path::Path) -> bool {
-    webkit::forget(folder);
-    true
+    webkit::forget(folder)
 }
 
 /// Runs a browser until it's told to quit.

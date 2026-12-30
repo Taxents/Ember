@@ -4,7 +4,7 @@
 use block2::RcBlock;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2_foundation::{NSError, NSString, NSUUID};
+use objc2_foundation::{NSDate, NSError, NSString, NSUUID};
 use objc2_web_kit::WKWebsiteDataStore;
 use std::path::Path;
 use std::sync::mpsc;
@@ -32,26 +32,52 @@ pub(crate) fn open(profile: &Path, mtm: MainThreadMarker) -> Retained<WKWebsiteD
     unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&id, mtm) }
 }
 
-/// Deletes what the profile's browser kept, then the folder. Its views must be closed. Waits for
-/// it (a few seconds at most): not to be called on the main thread.
-pub fn forget(profile: &Path) {
+/// Deletes what the profile's browser kept, then the folder; whether nothing it kept is left. Its
+/// views must be closed. Takes a few seconds at most: not to be called on the main thread.
+pub fn forget(profile: &Path) -> bool {
     if let Some(id) = id(profile) {
         let id = id.UUIDString().to_string();
-        // WebKit lets go of a store shortly after its last view.
-        let gone = (0..25).any(|_| {
-            let ok = remove(&id);
-            if !ok {
-                std::thread::sleep(Duration::from_millis(200));
+        // Emptied first, which can always be done. WebKit may keep the last page's process, and
+        // the store with it, for as long as half an hour.
+        let empty = clear(&id);
+        let gone = (0..5).any(|n| {
+            if n > 0 {
+                std::thread::sleep(Duration::from_millis(100));
             }
-            ok
+            remove(&id)
         });
         if !gone {
-            // The id stays, so another try can find it.
-            log::warn!("a browser's data is still in use");
-            return;
+            // The id stays, for the empty store to be used again or removed another time.
+            if !empty {
+                log::warn!("a browser's data is still there");
+            }
+            return empty;
         }
     }
-    let _ = std::fs::remove_dir_all(profile);
+    std::fs::remove_dir_all(profile).is_ok() || !profile.exists()
+}
+
+fn clear(id: &str) -> bool {
+    let id = id.to_string();
+    let (tx, rx) = mpsc::channel();
+    crate::on_main(move |mtm| {
+        let Some(id) = NSUUID::from_string(&NSString::from_str(&id)) else {
+            return;
+        };
+        let done = RcBlock::new(move || {
+            let _ = tx.send(());
+        });
+        // SAFETY: a valid id and block, on the main thread.
+        unsafe {
+            WKWebsiteDataStore::dataStoreForIdentifier(&id, mtm)
+                .removeDataOfTypes_modifiedSince_completionHandler(
+                    &WKWebsiteDataStore::allWebsiteDataTypes(mtm),
+                    &NSDate::distantPast(),
+                    &done,
+                );
+        }
+    });
+    rx.recv_timeout(Duration::from_secs(5)).is_ok()
 }
 
 fn remove(id: &str) -> bool {
@@ -63,6 +89,10 @@ fn remove(id: &str) -> bool {
             return;
         };
         let done = RcBlock::new(move |e: *mut NSError| {
+            // SAFETY: WebKit's own error, or null.
+            if let Some(e) = unsafe { e.as_ref() } {
+                log::debug!("browser data: {}", e.localizedDescription());
+            }
             let _ = tx.send(e.is_null());
         });
         // SAFETY: a valid id and block, on the main thread.

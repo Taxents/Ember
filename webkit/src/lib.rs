@@ -16,7 +16,10 @@ pub use view::{Cookies, Event, Handle, Options, View};
 /// Runs `f` on the main thread, soon.
 pub fn on_main(f: impl FnOnce(objc2::MainThreadMarker) + Send + 'static) {
     dispatch2::DispatchQueue::main().exec_async(move || {
-        f(objc2::MainThreadMarker::new().expect("the main queue runs on the main thread"))
+        let mtm = objc2::MainThreadMarker::new().expect("the main queue runs on the main thread");
+        // AppKit empties its own pool only as events come: until one did, a closed browser would
+        // live on.
+        objc2::rc::autoreleasepool(|_| f(mtm))
     });
 }
 
