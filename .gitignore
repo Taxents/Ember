@@ -16,6 +16,8 @@
 # Dev scripts; cutting a release stays.
 /tools/*
 !/tools/release.ps1
+!/tools/release.sh
+!/tools/mac/
 
 # The release signing key: never commit it.
 ember.key
