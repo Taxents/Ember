@@ -307,7 +307,7 @@ pub fn set_enabled(on: bool) {
 
 /// A connection to the Discord client.
 struct Ipc {
-    pipe: std::fs::File,
+    pipe: Pipe,
     nonce: u64,
 }
 
@@ -317,15 +317,30 @@ const OP_CLOSE: u32 = 2;
 const OP_PING: u32 = 3;
 const OP_PONG: u32 = 4;
 
+#[cfg(windows)]
+type Pipe = std::fs::File;
+#[cfg(unix)]
+type Pipe = std::os::unix::net::UnixStream;
+
+/// Where Discord listens: the first of ten that's there.
+#[cfg(windows)]
+fn open(i: usize) -> std::io::Result<Pipe> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(format!(r"\\.\pipe\discord-ipc-{i}"))
+}
+
+#[cfg(unix)]
+fn open(i: usize) -> std::io::Result<Pipe> {
+    Pipe::connect(std::env::temp_dir().join(format!("discord-ipc-{i}")))
+}
+
 impl Ipc {
     fn connect(app_id: &str) -> std::io::Result<Ipc> {
         let mut last = std::io::Error::from(std::io::ErrorKind::NotFound);
         for i in 0..10 {
-            match std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(format!(r"\\.\pipe\discord-ipc-{i}"))
-            {
+            match open(i) {
                 Ok(pipe) => {
                     let mut c = Ipc { pipe, nonce: 0 };
                     c.write(OP_HANDSHAKE, &json!({ "v": 1, "client_id": app_id }))?;

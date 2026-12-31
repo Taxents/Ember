@@ -106,6 +106,7 @@ impl Session {
     }
 }
 
+#[cfg(windows)]
 pub(crate) mod dpapi {
     use crate::{Error, Result};
     use windows::Win32::Foundation::{HLOCAL, LocalFree};
@@ -164,5 +165,126 @@ pub(crate) mod dpapi {
         let blob = protect(b"secret").unwrap();
         assert_ne!(&blob[..], b"secret");
         assert_eq!(unprotect(&blob).unwrap(), b"secret");
+    }
+}
+
+/// The same on a Mac, under the same name: the Keychain keeps a key for this user's Ember, and
+/// what's written is sealed with it.
+#[cfg(target_os = "macos")]
+pub(crate) mod dpapi {
+    use crate::{Error, Result};
+    use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+    use std::sync::Mutex;
+
+    const KEY: usize = 32;
+
+    fn failed(e: impl std::fmt::Display) -> Error {
+        Error::Unavailable(format!("Keychain: {e}"))
+    }
+
+    fn random<const N: usize>() -> Result<[u8; N]> {
+        let mut b = [0; N];
+        getrandom::fill(&mut b).map_err(failed)?;
+        Ok(b)
+    }
+
+    /// Development builds keep theirs in a file: each build is another program to the Keychain,
+    /// which would ask about it every time.
+    #[cfg(debug_assertions)]
+    fn stored(make: bool) -> Result<Vec<u8>> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = crate::paths::config_dir().join("dev-key");
+        match std::fs::read(&file) {
+            Ok(k) => return Ok(k),
+            Err(e) if !make || e.kind() != std::io::ErrorKind::NotFound => return Err(failed(e)),
+            Err(_) => {}
+        }
+        let key: [u8; KEY] = random()?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&file)
+            .and_then(|mut f| f.write_all(&key))
+            .map_err(failed)?;
+        Ok(key.to_vec())
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn stored(make: bool) -> Result<Vec<u8>> {
+        use security_framework::passwords::{get_generic_password, set_generic_password};
+        const NOT_FOUND: i32 = -25300;
+        const SERVICE: &str = "Ember";
+        const ACCOUNT: &str = "sign-ins";
+        match get_generic_password(SERVICE, ACCOUNT) {
+            Ok(k) => return Ok(k),
+            // Refused, or locked: a new key would lose what the old one sealed.
+            Err(e) if !make || e.code() != NOT_FOUND => return Err(failed(e)),
+            Err(_) => {}
+        }
+        let key: [u8; KEY] = random()?;
+        set_generic_password(SERVICE, ACCOUNT, &key).map_err(failed)?;
+        Ok(key.to_vec())
+    }
+
+    /// `make`: there has to be one from now on.
+    fn key(make: bool) -> Result<LessSafeKey> {
+        static KNOWN: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+        let mut known = KNOWN.lock().unwrap();
+        if known.is_none() {
+            *known = Some(stored(make)?);
+        }
+        let k = known.as_deref().unwrap_or_default();
+        Ok(LessSafeKey::new(
+            UnboundKey::new(&CHACHA20_POLY1305, k).map_err(failed)?,
+        ))
+    }
+
+    /// A nonce, then what's sealed with it.
+    pub fn protect(data: &[u8]) -> Result<Vec<u8>> {
+        let nonce: [u8; NONCE_LEN] = random()?;
+        let mut sealed = data.to_vec();
+        key(true)?
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::empty(),
+                &mut sealed,
+            )
+            .map_err(failed)?;
+        Ok([&nonce[..], &sealed].concat())
+    }
+
+    pub fn unprotect(data: &[u8]) -> Result<Vec<u8>> {
+        let (nonce, sealed) = data
+            .split_first_chunk::<NONCE_LEN>()
+            .ok_or_else(|| failed("too short"))?;
+        let mut plain = sealed.to_vec();
+        let n = key(false)?
+            .open_in_place(
+                Nonce::assume_unique_for_key(*nonce),
+                Aad::empty(),
+                &mut plain,
+            )
+            .map_err(failed)?
+            .len();
+        plain.truncate(n);
+        Ok(plain)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dpapi::{protect, unprotect};
+
+    #[test]
+    fn what_is_kept_is_sealed_and_comes_back() {
+        let blob = protect(b"secret").unwrap();
+        assert!(!blob.windows(6).any(|w| w == b"secret"));
+        assert_eq!(unprotect(&blob).unwrap(), b"secret");
+        let mut bad = blob.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(unprotect(&bad).is_err());
+        assert!(unprotect(b"").is_err());
     }
 }

@@ -515,7 +515,7 @@ impl App {
 
     pub(crate) fn copy_link(&self, item: &Item) {
         if let Some(hwnd) = self.hwnd {
-            win::copy_text(hwnd, &pages::link(item));
+            platform::copy_text(hwnd, &pages::link(item));
         }
     }
 

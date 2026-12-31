@@ -20,6 +20,10 @@ crossbeam-channel = "0.5"
 log = "0.4"
 dirs = "7"
 sha1 = "0.10"
+# The Unison key id; already in the tree (iroh).
+getrandom = "0.3"
+
+[target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Security_Cryptography",
@@ -36,5 +40,13 @@ windows = { version = "0.62", features = [
 ] }
 # The `implement` macro (an IStream for Media Foundation) names this crate; already in the tree.
 windows-core = "0.62"
-# The Unison key id; already in the tree (iroh).
-getrandom = "0.3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Sign-ins on disk: the Keychain keeps their key. Both are already in the tree.
+ring = "0.17"
+security-framework = "3"
+# Music-video pictures: VideoToolbox.
+objc2-core-foundation = "0.3"
+objc2-core-media = "0.3"
+objc2-core-video = "0.3"
+objc2-video-toolbox = "0.3"

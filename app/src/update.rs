@@ -11,6 +11,9 @@
 //! the old one becomes `ember.exe.old` (deleted on the next start) and the new one takes its name.
 //! It runs from the next launch; the app offers to restart into it.
 //!
+//! On a Mac it's the whole of Ember.app that's swapped: `ember-mac.update` is that, zipped, with a
+//! signature and hash of its own.
+//!
 //! The release repo must be public: a private one can't be read without a token, and no token
 //! ships in the app. Until then the check simply finds nothing.
 
@@ -28,7 +31,10 @@ use std::time::Duration;
 /// Where releases are published ("owner/name").
 const REPO: &str = "Taxents/Ember";
 const UA: &str = concat!("Ember/", env!("CARGO_PKG_VERSION"));
-const ASSET: &str = "ember.update";
+const ASSET: &str = match cfg!(target_os = "macos") {
+    true => "ember-mac.update",
+    false => "ember.update",
+};
 /// The largest exe accepted.
 const MAX_EXE: u64 = 200 * 1024 * 1024;
 
@@ -38,10 +44,22 @@ const PUBLIC_KEY: &str = "RWRF2StWuqEeLNcq2Lp7wdDSfXBMRGlkoEUGuIkltIfYFw9E3tr26y
 
 /// Deletes what the last update left behind. Call once at start.
 pub fn clean_up() {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = std::fs::remove_file(sibling(&exe, ".old"));
-        let _ = std::fs::remove_file(sibling(&exe, ".new"));
+    if let Some(exe) = installed_at() {
+        system::clean_up(&exe);
     }
+}
+
+/// What an update replaces: this program, or on a Mac the app it's in (none: started on its own).
+fn installed_at() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    if !cfg!(target_os = "macos") {
+        return Some(exe);
+    }
+    // Ember.app/Contents/MacOS/ember
+    let app = exe.ancestors().nth(3)?;
+    app.extension()
+        .is_some_and(|e| e == "app")
+        .then(|| app.to_path_buf())
 }
 
 /// Where an update is.
@@ -84,7 +102,7 @@ pub fn check(report: &dyn Fn(Status)) -> Status {
         report(s.clone());
         s
     };
-    if cfg!(debug_assertions) {
+    if cfg!(debug_assertions) || installed_at().is_none() {
         return done(Status::Off);
     }
     report(Status::Checking);
@@ -160,7 +178,7 @@ pub fn download_and_install(version: &str, report: &dyn Fn(Status)) -> Status {
         Ok(k) => k,
         Err(e) => return unverified(&e),
     };
-    let Ok(exe) = std::env::current_exe() else {
+    let Some(exe) = installed_at() else {
         return done(Status::DownloadFailed(version.to_string()));
     };
     let Some(sig) = get_bytes(&release.sig_url, 4096).and_then(|b| String::from_utf8(b).ok())
@@ -174,8 +192,9 @@ pub fn download_and_install(version: &str, report: &dyn Fn(Status)) -> Status {
         },
         None => None,
     };
-    let part = sibling(&exe, &format!(".{version}.part"));
-    remove_other_parts(&exe, &part);
+    let beside = system::part_beside(&exe);
+    let part = sibling(&beside, &format!(".{version}.part"));
+    remove_other_parts(&beside, &part);
     if let Err(e) = download(&release, &part, report) {
         log::warn!("update {version}: download: {e}");
         return done(Status::DownloadFailed(version.to_string()));
@@ -183,7 +202,7 @@ pub fn download_and_install(version: &str, report: &dyn Fn(Status)) -> Status {
     let Ok(bytes) = std::fs::read(&part) else {
         return done(Status::DownloadFailed(version.to_string()));
     };
-    if let Err(e) = verify(&key, &bytes, &sig, version) {
+    if let Err(e) = verify(&key, &bytes, &sig, version, ASSET) {
         // A bad file isn't resumed from; the next try starts over.
         let _ = std::fs::remove_file(&part);
         return unverified(&e);
@@ -195,7 +214,7 @@ pub fn download_and_install(version: &str, report: &dyn Fn(Status)) -> Status {
         return unverified("hash mismatch");
     }
     drop(bytes);
-    match install(&exe, &part) {
+    match system::install(&exe, &part) {
         Ok(()) => {
             log::info!("update {version} installed; runs from the next start");
             done(Status::Ready(version.to_string()))
@@ -314,8 +333,8 @@ pub const RESTARTED: &str = "--restarted";
 
 /// Starts the installed version (call as this one exits).
 pub fn restart() {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).arg(RESTARTED).spawn();
+    if let Some(exe) = installed_at() {
+        system::start(&exe);
     }
 }
 
@@ -490,32 +509,120 @@ fn public_key(b64: &str) -> Result<PublicKey, String> {
 }
 
 /// Checks `sig` (a `.minisig` file) is `key`'s signature of `data`, made for `version`: its trusted
-/// comment must name it (`version:1.2.3`), so an older signed exe can't pass as a newer one.
-fn verify(key: &PublicKey, data: &[u8], sig: &str, version: &str) -> Result<(), String> {
+/// comment must name it (`version:1.2.3`), so an older signed exe can't pass as a newer one, and
+/// the `asset` it is (`file:ember.update`), so neither can another system's.
+fn verify(
+    key: &PublicKey,
+    data: &[u8],
+    sig: &str,
+    version: &str,
+    asset: &str,
+) -> Result<(), String> {
     let sig = Signature::decode(sig).map_err(|e| format!("bad signature file: {e}"))?;
     key.verify(data, &sig, false)
         .map_err(|e| format!("signature: {e}"))?;
-    let want = format!("version:{version}");
-    if !sig.trusted_comment().split_whitespace().any(|w| w == want) {
+    let says = |want: String| sig.trusted_comment().split_whitespace().any(|w| w == want);
+    if !says(format!("version:{version}")) || !says(format!("file:{asset}")) {
         return Err(format!(
-            "signature is for {:?}, not {version}",
+            "signature is for {:?}, not {asset} {version}",
             sig.trusted_comment()
         ));
     }
     Ok(())
 }
 
-/// Swaps the verified download at `new` in for `exe`.
-fn install(exe: &Path, new: &Path) -> std::io::Result<()> {
-    let old = sibling(exe, ".old");
-    let _ = std::fs::remove_file(&old);
-    std::fs::rename(exe, &old)?;
+/// Puts `new` in the place of `exe`, which becomes `old`.
+fn swap(exe: &Path, new: &Path, old: &Path) -> std::io::Result<()> {
+    std::fs::rename(exe, old)?;
     if let Err(e) = std::fs::rename(new, exe) {
-        // Put the running one back rather than leave no exe at all.
-        let _ = std::fs::rename(&old, exe);
+        // Put the running one back rather than leave none at all.
+        let _ = std::fs::rename(old, exe);
         return Err(e);
     }
     Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+mod system {
+    use super::*;
+
+    pub fn clean_up(exe: &Path) {
+        let _ = std::fs::remove_file(sibling(exe, ".old"));
+        let _ = std::fs::remove_file(sibling(exe, ".new"));
+    }
+
+    /// What a download is named after, and beside: a rename away from its place.
+    pub fn part_beside(exe: &Path) -> PathBuf {
+        exe.to_path_buf()
+    }
+
+    /// Swaps the verified download at `new` in for `exe`.
+    pub fn install(exe: &Path, new: &Path) -> std::io::Result<()> {
+        let old = sibling(exe, ".old");
+        let _ = std::fs::remove_file(&old);
+        swap(exe, new, &old)
+    }
+
+    pub fn start(exe: &Path) {
+        let _ = std::process::Command::new(exe).arg(RESTARTED).spawn();
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod system {
+    use super::*;
+    use std::process::Command;
+
+    /// Beside the app, so swapping is only renaming, and out of sight there.
+    fn aside(app: &Path, name: &str) -> PathBuf {
+        app.with_file_name(name)
+    }
+
+    const OLD: &str = ".ember-old";
+    const NEW: &str = ".ember-new";
+
+    pub fn clean_up(app: &Path) {
+        let _ = std::fs::remove_dir_all(aside(app, OLD));
+        let _ = std::fs::remove_dir_all(aside(app, NEW));
+    }
+
+    /// Not in Applications, where it would be seen.
+    pub fn part_beside(_: &Path) -> PathBuf {
+        let dir = music_core::paths::cache_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("update")
+    }
+
+    /// Unpacks the verified download at `zip` and swaps it in for `app`.
+    pub fn install(app: &Path, zip: &Path) -> std::io::Result<()> {
+        clean_up(app);
+        let (new, old) = (aside(app, NEW), aside(app, OLD));
+        let r = (|| {
+            // The system's own, which keeps what the app's signature covers.
+            let ok = Command::new("/usr/bin/ditto")
+                .args(["-x", "-k"])
+                .args([zip, &new])
+                .status()?;
+            let unpacked = new.join("Ember.app");
+            if !ok.success() || !unpacked.join("Contents/MacOS/ember").is_file() {
+                return Err(std::io::Error::other("no app in the update"));
+            }
+            swap(app, &unpacked, &old)
+        })();
+        let _ = std::fs::remove_dir_all(&new);
+        if r.is_ok() {
+            let _ = std::fs::remove_file(zip);
+        }
+        r
+    }
+
+    pub fn start(app: &Path) {
+        let _ = Command::new("/usr/bin/open")
+            .arg("-n")
+            .arg(app)
+            .args(["--args", RESTARTED])
+            .spawn();
+    }
 }
 
 /// Deletes partial downloads of other versions.
@@ -629,12 +736,52 @@ sMIVovIC6uCpVtbX+JtFy05OQWaoX2TCKIylUTu65dz1kYWDLHdtISlTq3rkJfee1yV/k5SCFDz0s5Vd
     #[test]
     fn signature() {
         let key = public_key(TEST_KEY).unwrap();
-        assert_eq!(verify(&key, TEST_DATA, TEST_SIG, "1.2.3"), Ok(()));
+        assert_eq!(
+            verify(&key, TEST_DATA, TEST_SIG, "1.2.3", "ember.exe"),
+            Ok(())
+        );
         // Another version, other bytes, a tampered signature.
-        assert!(verify(&key, TEST_DATA, TEST_SIG, "1.2.4").is_err());
-        assert!(verify(&key, b"ember test updatf", TEST_SIG, "1.2.3").is_err());
+        assert!(verify(&key, TEST_DATA, TEST_SIG, "1.2.4", "ember.exe").is_err());
+        assert!(verify(&key, b"ember test updatf", TEST_SIG, "1.2.3", "ember.exe").is_err());
+        // Another system's.
+        assert!(verify(&key, TEST_DATA, TEST_SIG, "1.2.3", "ember-mac.update").is_err());
         let bad = TEST_SIG.replacen("RUQB", "RUQC", 1);
-        assert!(verify(&key, TEST_DATA, &bad, "1.2.3").is_err());
-        assert!(verify(&key, TEST_DATA, "not a signature", "1.2.3").is_err());
+        assert!(verify(&key, TEST_DATA, &bad, "1.2.3", "ember.exe").is_err());
+        assert!(verify(&key, TEST_DATA, "not a signature", "1.2.3", "ember.exe").is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_app_is_swapped_whole_or_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("ember-swap-{}", std::process::id()));
+        let make = |app: &Path, says: &str| {
+            std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+            std::fs::write(app.join("Contents/MacOS/ember"), says).unwrap();
+        };
+        let app = dir.join("Apps/Ember.app");
+        let says = || std::fs::read_to_string(app.join("Contents/MacOS/ember")).unwrap();
+        make(&app, "old");
+        make(&dir.join("made/Ember.app"), "new");
+        let zip = dir.join("update.1.2.3.part");
+        let ok = std::process::Command::new("/usr/bin/ditto")
+            .args(["-c", "-k", "--keepParent"])
+            .args([&dir.join("made/Ember.app"), &zip])
+            .status()
+            .unwrap();
+        assert!(ok.success());
+
+        let bad = dir.join("bad.part");
+        std::fs::write(&bad, "not a zip").unwrap();
+        assert!(system::install(&app, &bad).is_err());
+        assert_eq!(says(), "old");
+
+        system::install(&app, &zip).unwrap();
+        assert_eq!(says(), "new");
+        assert!(!zip.exists());
+        system::clean_up(&app);
+        // Nothing left lying about.
+        let left = std::fs::read_dir(dir.join("Apps")).unwrap().count();
+        assert_eq!(left, 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

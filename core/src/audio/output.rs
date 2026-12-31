@@ -324,6 +324,15 @@ where
 /// silence otherwise spends many times the usual cost on every sample.
 #[inline]
 pub(crate) fn no_denormals() {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: only this thread's floating-point control register changes, and only its
+    // flush-to-zero flag (bit 24), which no Rust code relies on.
+    unsafe {
+        let mut fpcr: u64;
+        std::arch::asm!("mrs {}, fpcr", out(reg) fpcr, options(nomem, nostack, preserves_flags));
+        fpcr |= 1 << 24;
+        std::arch::asm!("msr fpcr, {}", in(reg) fpcr, options(nomem, nostack, preserves_flags));
+    }
     #[cfg(target_arch = "x86_64")]
     // SAFETY: only this thread's SSE control register changes, and only the FTZ (bit 15) and
     // DAZ (bit 6) flags, which no Rust code relies on.
@@ -905,7 +914,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn denormals_become_zero_on_the_audio_thread() {
         std::thread::spawn(|| {
             let tiny = std::hint::black_box(f32::MIN_POSITIVE);

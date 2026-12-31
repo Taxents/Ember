@@ -13,7 +13,12 @@ permissions:
 
 jobs:
   check:
-    runs-on: windows-latest
+    strategy:
+      # What breaks on one is worth knowing about the other too.
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 

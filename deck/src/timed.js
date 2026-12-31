@@ -19,7 +19,10 @@ const Timed = (post, d) => {
   const KEY = 'ember.late';
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  let late = { ...d.late };
+  // WebKit falls silent for some 200 ms whenever the speed changes: jumping is over sooner.
+  const rate = window.webkit ? null : d.rate;
+
+  let late = { ...d.late, ...(window.webkit && { go: 400, jump: 180 }) };
   try { late = { ...late, ...JSON.parse(localStorage.getItem(KEY)) }; } catch {}
 
   // Ember's clock is this far ahead of the page's: from the quickest of the last few round trips.
@@ -75,7 +78,7 @@ const Timed = (post, d) => {
   // Something new is wanted: whatever was under way stops.
   function drop() {
     turn++; moves++; dues++;
-    if (moving && d.rate) d.rate(1);
+    if (moving && rate) rate(1);
     moving = false;
   }
 
@@ -103,18 +106,18 @@ const Timed = (post, d) => {
   // Into step: `ms` is due at `at`.
   async function align(c) {
     const mine = ++moves, wanted = () => mine === moves;
-    if (moving && d.rate) d.rate(1);
+    if (moving && rate) rate(1);
     moving = true;
     const p = await d.place();
     if (!wanted()) return;
     if (p && p.playing) {
       const b = c.ms + (p.at + ahead - c.at) - p.ms;
-      if (d.rate && Math.abs(b) <= GLIDE) {
+      if (rate && Math.abs(b) <= GLIDE) {
         const by = Math.abs(b) > 30 ? 0.01 : 0.005;
-        d.rate(1 + Math.sign(b) * by);
+        rate(1 + Math.sign(b) * by);
         await sleep(Math.abs(b) / by);
         if (!wanted()) return;
-        d.rate(1);
+        rate(1);
       } else {
         const at = now() + late.jump, ms = c.ms + (at - c.at);
         if (ms >= 0 && ms < p.ms + d.left()) {

@@ -1,9 +1,11 @@
 # Builds a release when a version tag (v1.2.3) is pushed: ember.update (ember.exe under a name nobody
 # runs from Downloads), its minisign signature and its
 # SHA-256, which the app's updater downloads and checks, plus EmberSetup.exe, the installer for new
-# users. The tag must match the app's Cargo.toml version.
+# users. For Macs the same: ember-mac.update (Ember.app, zipped) with its signature and SHA-256, and
+# Ember.dmg for new users. The tag must match the app's Cargo.toml version.
 #
-# Two jobs: `build` reads the repository only and hands the files on as an artifact; `publish`
+# Three jobs: `mac` builds the Mac's files, `build` Windows' and signs both (so only it sees the
+# key); they read the repository only and hand the files on as artifacts. `publish`
 # can write (to create the release) but runs no project code. Actions are pinned to commits; the
 # comment beside each is the tag it was taken from.
 #
@@ -11,6 +13,10 @@
 #   MINISIGN_SECRET_KEY  the whole of the minisign secret key file (made with `minisign -G -W`, see
 #                        tools/release.ps1). Without it the build fails: unsigned releases would
 #                        never be installed by the app anyway.
+#   MAC_CERTIFICATE, MAC_CERTIFICATE_PASSWORD
+#                        the certificate Ember.app is signed with, from tools/mac/certificate.sh.
+#                        Without it the app is signed for no one and still runs, but its Keychain
+#                        and permissions are asked about again after every update.
 #   FANART_KEY           the fanart.tv key; without it the build has no artist logos but works.
 name: Release
 
@@ -29,7 +35,69 @@ env:
   INNO_VERSION: 6.7.1
 
 jobs:
+  mac:
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.2"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Write secrets.toml
+        env:
+          FANART_KEY: ${{ secrets.FANART_KEY }}
+        run: printf 'fanart_key = "%s"\n' "$FANART_KEY" > secrets.toml
+
+      - name: Build
+        run: cargo build --release -p music-app --target aarch64-apple-darwin
+
+      # In a keychain of its own, gone with the runner.
+      - name: Certificate
+        env:
+          MAC_CERTIFICATE: ${{ secrets.MAC_CERTIFICATE }}
+          MAC_CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+        run: |
+          if [ -z "$MAC_CERTIFICATE" ]; then
+            echo "::warning::MAC_CERTIFICATE is not set: Ember.app is signed for no one"
+            exit 0
+          fi
+          chain="$RUNNER_TEMP/ember.keychain-db"
+          pass=$(uuidgen)
+          printf '%s' "$MAC_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/ember.p12"
+          security create-keychain -p "$pass" "$chain"
+          security set-keychain-settings "$chain"
+          security unlock-keychain -p "$pass" "$chain"
+          security import "$RUNNER_TEMP/ember.p12" -k "$chain" -P "$MAC_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/ember.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$pass" "$chain" > /dev/null
+          security list-keychains -d user -s "$chain" $(security list-keychains -d user | tr -d '"')
+          # By its hash: nothing vouches for a certificate one made oneself, so it has no other
+          # name that codesign takes.
+          echo "EMBER_SIGN=$(security find-identity "$chain" | awk '/[0-9A-F]{40}/ {print $2; exit}')" >> "$GITHUB_ENV"
+
+      - name: Package
+        run: |
+          mkdir out
+          tools/mac/bundle.sh target/aarch64-apple-darwin/release/ember build
+          tools/mac/dmg.sh build/Ember.app out/Ember.dmg
+          ditto -c -k --keepParent build/Ember.app out/ember-mac.update
+          shasum -a 256 out/ember-mac.update | cut -d' ' -f1 | tr -d '\n' > out/ember-mac.update.sha256
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mac
+          path: out/
+          if-no-files-found: error
+
   build:
+    needs: mac
     runs-on: windows-latest
     permissions:
       contents: read
@@ -67,8 +135,13 @@ jobs:
           Copy-Item out/ember.exe out/ember.update
           (Get-FileHash out/ember.update -Algorithm SHA256).Hash.ToLower() | Set-Content out/ember.update.sha256 -NoNewline -Encoding ascii
 
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: mac
+          path: out
+
       # ember.update.minisig: the app installs an update only if this verifies against the public key
-      # built into it (app/src/update.rs), and only if the trusted comment names its version.
+      # built into it (app/src/update.rs), and only if the trusted comment names its version and file.
       - name: Sign
         shell: pwsh
         env:
@@ -85,8 +158,10 @@ jobs:
           Set-Content -Path $key -Value $env:MINISIGN_SECRET_KEY -Encoding ascii
           try {
             $v = "$env:TAG".TrimStart('v')
-            & $minisign -S -s $key -m out/ember.update -x out/ember.update.minisig -t "version:$v file:ember.update"
-            if ($LASTEXITCODE -ne 0) { throw "minisign failed ($LASTEXITCODE)" }
+            foreach ($f in "ember.update", "ember-mac.update") {
+              & $minisign -S -s $key -m "out/$f" -x "out/$f.minisig" -t "version:$v file:$f"
+              if ($LASTEXITCODE -ne 0) { throw "minisign failed ($LASTEXITCODE)" }
+            }
           } finally {
             Remove-Item $key -Force
           }
@@ -130,4 +205,4 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" out/EmberSetup.exe out/ember.update out/ember.update.minisig out/ember.update.sha256 --title "$TAG" --generate-notes --notes "**Download EmberSetup.exe** to install Ember. The ember.update files are for updates the app installs by itself."
+          gh release create "$TAG" out/EmberSetup.exe out/Ember.dmg out/ember.update out/ember.update.minisig out/ember.update.sha256 out/ember-mac.update out/ember-mac.update.minisig out/ember-mac.update.sha256 --title "$TAG" --generate-notes --notes "**Windows:** download EmberSetup.exe. **Mac** (Apple silicon, macOS 14.2 or later): download Ember.dmg; the README says how to open it the first time. The .update files are for updates the app installs by itself."

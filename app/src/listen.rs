@@ -960,7 +960,7 @@ impl App {
 
     fn together_copy_code(&self, code: &str) {
         if let Some(hwnd) = self.hwnd {
-            crate::win::copy_text(hwnd, code);
+            crate::platform::copy_text(hwnd, code);
         }
     }
 
@@ -976,7 +976,7 @@ impl App {
     pub(crate) fn together_opened(&mut self) {
         let found = self
             .hwnd
-            .and_then(crate::win::paste_text)
+            .and_then(crate::platform::paste_text)
             .and_then(|t| together::parse_code(&t))
             .filter(|c| match &self.together {
                 Some(Session::Hosting(h)) => *c != h.link.code(),

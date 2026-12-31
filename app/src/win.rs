@@ -50,6 +50,16 @@ pub enum Remote {
     Displays,
 }
 
+/// The app's window.
+pub type Window = HWND;
+
+pub fn window_of(h: raw_window_handle::RawWindowHandle) -> Option<Window> {
+    match h {
+        raw_window_handle::RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as _)),
+        _ => None,
+    }
+}
+
 /// Draw at the display's real resolution instead of letting Windows stretch a 96-DPI bitmap.
 /// Must run before any window exists.
 pub fn dpi_aware() {
@@ -541,7 +551,11 @@ fn glyph(g: Glyph) -> HICON {
     }
 }
 
-/// Puts text on the clipboard.
+/// Shows a folder in Explorer.
+pub fn open_folder(dir: &std::path::Path) {
+    let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+}
+
 /// Opens a web page in the default browser.
 pub fn open_url(url: &str) {
     use windows::Win32::UI::Shell::ShellExecuteW;
@@ -564,6 +578,7 @@ pub fn open_url(url: &str) {
     }
 }
 
+/// Puts text on the clipboard.
 pub fn copy_text(hwnd: HWND, text: &str) {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::DataExchange::{

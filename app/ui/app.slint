@@ -739,7 +739,7 @@ component Sidebar inherits Rectangle {
             if !root.collapsed: IconButton {
                 x: parent.width - self.width - 4px;
                 icon: "settings";
-                tooltip: "Settings (Ctrl+,)";
+                tooltip: Platform.os == OperatingSystemType.macos ? "Settings (⌘,)" : "Settings (Ctrl+,)";
                 active: Ui.page.kind == PageKind.settings;
                 clicked => {
                     Ui.navigate(PageKind.settings, "", "Settings");

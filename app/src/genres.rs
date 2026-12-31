@@ -228,7 +228,7 @@ pub fn look_up(albums: Vec<AlbumCard>, found: fn(Vec<(String, Option<String>)>))
     let spawned = std::thread::Builder::new()
         .name("genres".into())
         .spawn(move || {
-            crate::win::below_normal_priority();
+            crate::platform::below_normal_priority();
             let mut batch = Vec::new();
             let mut sent = std::time::Instant::now();
             for a in &albums {
