@@ -94,8 +94,7 @@ impl App {
         self.hidden_lists.clear();
         self.library_wish.clear();
         self.playlist_rows.set_vec(Vec::new());
-        g.set_account_name(SharedString::new());
-        g.set_account_photo(Image::default());
+        self.show_accounts();
         if !signed_in {
             return;
         }
@@ -108,11 +107,10 @@ impl App {
                     // Signed out, or in to another, meanwhile.
                     _ if !a.client.signed_in() || seq != a.account_seq => {}
                     Ok(acc) => {
-                        a.ui()
-                            .global::<Ui>()
-                            .set_account_name(acc.name.clone().into());
+                        a.settings.accounts.insert(a.client.service(), acc.clone());
+                        a.save_later();
                         a.account = Some(acc);
-                        a.account_images();
+                        a.show_accounts();
                     }
                     Err(e) => {
                         log::warn!("account: {e}");
@@ -830,6 +828,10 @@ impl App {
     /// it); returns its browse id.
     pub(crate) fn playlist_made(&mut self, id: String, title: &str) -> String {
         let id = self.client.playlist_page_id(&id);
+        // Switched to another service meanwhile: it shows once that one's back in use.
+        if here::foreign(self.client.service(), &id) {
+            return id;
+        }
         let card = PlaylistCard {
             id: id.clone(),
             title: title.into(),
@@ -912,16 +914,6 @@ impl App {
         let g = ui.global::<Ui>();
         g.set_hidden_count(rows.len() as i32);
         g.set_hidden_playlists(Rc::new(VecModel::from(rows)).into());
-    }
-
-    pub(crate) fn account_images(&mut self) {
-        let Some(acc) = &self.account else { return };
-        let px = self.px(ACCOUNT_ART);
-        if let Some(url) = images::url_for(&acc.photo, px)
-            && let Some(img) = self.images.get(&url, px, image_loaded)
-        {
-            self.ui().global::<Ui>().set_account_photo(img);
-        }
     }
 
     pub(crate) fn sidebar_cover(&mut self, i: usize) {

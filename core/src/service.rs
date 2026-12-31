@@ -1,5 +1,6 @@
-//! The music service in use. Ember signs in to one at a time (YouTube Music, Spotify or Apple
-//! Music) and everything comes from it: library, search, pages and the songs themselves.
+//! The music service in use. Ember can stay signed in to several (YouTube Music, Spotify and Apple
+//! Music), one of them in use, and everything comes from that one: library, search, pages and the
+//! songs themselves.
 //!
 //! [`Client`] is what the app talks to. YouTube Music is built in ([`yt::Client`]); the others
 //! implement [`Provider`] and speak the same plain data ([`yt::model`]). Ids say which service
@@ -12,7 +13,7 @@ use crate::yt::model::*;
 use crate::yt::{self, Session};
 use crate::{Error, Result, lyrics};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -32,6 +33,12 @@ impl Service {
             Service::Spotify => "Spotify",
             Service::Apple => "Apple Music",
         }
+    }
+
+    /// Whether listening on it takes a paid plan (Spotify's player and Apple's play whole songs
+    /// for subscribers only).
+    pub fn paid(self) -> bool {
+        self != Service::YouTube
     }
 
     /// The service an id belongs to (songs, albums, artists, playlists).
@@ -209,7 +216,7 @@ pub struct Client {
     pub yt: Arc<yt::Client>,
     spotify: Arc<dyn Provider>,
     apple: Arc<dyn Provider>,
-    active: RwLock<Service>,
+    active: Service,
 }
 
 impl Client {
@@ -223,7 +230,7 @@ impl Client {
             yt,
             spotify,
             apple,
-            active: RwLock::new(active),
+            active,
         }
     }
 
@@ -233,16 +240,23 @@ impl Client {
             yt: Arc::new(yt::Client::new(None)),
             spotify: self.spotify.clone(),
             apple: self.apple.clone(),
-            active: RwLock::new(self.service()),
+            active: self.active,
+        }
+    }
+
+    /// The same accounts with `s` in use. What was asked of this one goes on, on the service it
+    /// was asked of: a like sent just before switching mustn't land on another one.
+    pub fn on(&self, s: Service) -> Client {
+        Client {
+            yt: self.yt.clone(),
+            spotify: self.spotify.clone(),
+            apple: self.apple.clone(),
+            active: s,
         }
     }
 
     pub fn service(&self) -> Service {
-        *self.active.read().unwrap()
-    }
-
-    pub fn use_service(&self, s: Service) {
-        *self.active.write().unwrap() = s;
+        self.active
     }
 
     /// The provider in use; `None`: YouTube Music.

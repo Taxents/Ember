@@ -431,6 +431,11 @@ impl App {
     }
 
     pub(crate) fn use_tracks(&mut self, tracks: Vec<Track>, mode: Mode, seq: u64) {
+        // Switched to another service since: they don't play on this one.
+        let on = self.client.service();
+        if tracks.iter().any(|t| here::foreign(on, &t.video_id)) {
+            return;
+        }
         // Queueing adds up; playing is only for the latest click.
         if matches!(mode, Mode::Play | Mode::Shuffle) && seq != self.play_seq {
             return;

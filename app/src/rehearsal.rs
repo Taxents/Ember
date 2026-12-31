@@ -9,6 +9,7 @@
 //! `EMBER_DUMP=<file>` keeps what was heard; `EMBER_SONG=<wav>`: the other side's real song. Each
 //! says four times a second what it plays, and where.
 //!
+//! `EMBER_SHOW=1` shows the window. `EMBER_PLAY=switch`: switching accounts.
 //! `EMBER_REHEARSE=host:apple EMBER_PLAY=history`: one copy alone, with a history from YouTube
 //! Music, clicking through the Artists page.
 
@@ -69,7 +70,7 @@ fn songs(s: Service) -> Vec<Track> {
         .collect()
 }
 
-struct Shelf(Service);
+struct Shelf(Service, std::sync::atomic::AtomicBool);
 
 fn no<T>() -> Result<T> {
     Err(Error::Unavailable("not in a rehearsal".into()))
@@ -77,14 +78,19 @@ fn no<T>() -> Result<T> {
 
 impl Provider for Shelf {
     fn signed_in(&self) -> bool {
-        true
+        !self.1.load(std::sync::atomic::Ordering::Relaxed)
     }
     fn expired(&self) -> bool {
         false
     }
-    fn sign_out(&self) {}
+    fn sign_out(&self) {
+        self.1.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     fn account(&self) -> Result<Account> {
-        no()
+        Ok(Account {
+            name: "Robin Vale".into(),
+            ..Default::default()
+        })
     }
     fn home(&self) -> Result<Feed> {
         no()
@@ -240,8 +246,8 @@ pub(crate) fn run(role: &str) {
     let youtube = Arc::new(yt::Client::new(None));
     let client = Arc::new(Client::new(
         youtube.clone(),
-        Arc::new(Shelf(Service::Spotify)),
-        Arc::new(Shelf(Service::Apple)),
+        Arc::new(Shelf(Service::Spotify, Default::default())),
+        Arc::new(Shelf(Service::Apple, Default::default())),
         service,
     ));
     // Signed out, and never asked anything.
@@ -267,17 +273,23 @@ pub(crate) fn run(role: &str) {
     wire(&ui);
     with(|a| a.start());
     forward_engine_events();
+    // To be looked at.
+    if std::env::var_os("EMBER_SHOW").is_some() {
+        ui.show().expect("window");
+    }
 
     let play = std::env::var("EMBER_PLAY").unwrap_or_default();
     let code = std::env::var("EMBER_CODE").unwrap_or_default();
     let long = match play.as_str() {
         "" => 62,
         "history" => 20,
+        "switch" => 15,
         _ => 40,
     };
     let mut act = match play.as_str() {
         "" => script(host, service, code),
         "history" => history_script(),
+        "switch" => switch_script(),
         "tune" => short_script(host, service, code, false, Some("The Tune")),
         p => short_script(host, service, code, p == "late", None),
     };
@@ -416,6 +428,76 @@ fn short_script(
         if next {
             step += 1;
         }
+    })
+}
+
+/// Switches between Apple Music and Spotify while each has a queue, then signs out.
+/// `EMBER_REHEARSE=host:apple EMBER_PLAY=switch`.
+fn switch_script() -> Box<dyn FnMut(&mut App)> {
+    let mut step = 0;
+    let mut since = Instant::now();
+    let queue = |a: &App| a.player.queue().to_vec();
+    Box::new(move |a| {
+        if since.elapsed() < Duration::from_millis(700) {
+            return;
+        }
+        since = Instant::now();
+        let g = |a: &App| a.ui().global::<Ui>().get_service();
+        match step {
+            0 => a.play_list(songs(Service::Apple), Some(1), Some(false)),
+            1 => {
+                let old = a.client.clone();
+                a.sign_in_with(1, "");
+                assert_eq!(
+                    old.service(),
+                    Service::Apple,
+                    "what's under way keeps its service"
+                );
+                assert_eq!((a.client.service(), g(a)), (Service::Spotify, 1));
+                assert!(queue(a).is_empty(), "Spotify had no queue");
+                println!("OK switched; Apple Music's queue is put by");
+                // Songs fetched for the service just left.
+                let seq = a.play_seq;
+                a.use_tracks(songs(Service::Apple), Mode::Queue, seq);
+                assert!(queue(a).is_empty(), "late songs are dropped");
+                println!("OK songs that come late aren't mixed in");
+            }
+            2 => a.play_list(songs(Service::Spotify), Some(0), Some(true)),
+            3 => {
+                a.sign_in_with(2, "");
+                let want: Vec<String> = songs(Service::Apple)
+                    .into_iter()
+                    .map(|t| t.video_id)
+                    .collect();
+                assert_eq!(queue(a), want);
+                assert_eq!(a.player.current(), Some(want[1].as_str()));
+                assert!(!a.player.shuffle());
+                println!("OK back, with its queue at the song it was at");
+            }
+            4 => {
+                a.sign_in_with(1, "");
+                assert!(!queue(a).is_empty() && a.player.shuffle());
+                assert!(queue(a).iter().all(|i| Service::of(i) == Service::Spotify));
+                println!("OK Spotify's is back, shuffled still");
+                a.sign_in_with(1, "");
+                assert!(!queue(a).is_empty());
+                println!("OK picking the one in use changes nothing");
+            }
+            5 => {
+                a.sign_out(1);
+                assert_eq!(a.client.service(), Service::Apple);
+                assert!(a.client.signed_in() && !queue(a).is_empty());
+                println!("OK signed out of one, the other takes over");
+            }
+            6 => {
+                a.sign_out(2);
+                assert!(!a.client.signed_in() && queue(a).is_empty());
+                assert!(!a.ui().global::<Ui>().get_signed_in());
+                println!("OK signed out of all; done");
+            }
+            _ => {}
+        }
+        step += 1;
     })
 }
 

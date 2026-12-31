@@ -131,6 +131,7 @@ impl App {
         let hidden = self.settings.hidden_playlists.clone();
         let listens = self.listens.clone();
         let logging = self.settings.listening_history;
+        let account = self.account_seq;
         workers::run_urgent(
             move || {
                 let t = std::time::Instant::now();
@@ -150,7 +151,12 @@ impl App {
                 res
             },
             move |res| {
-                with(|a| a.page_arrived(generation, key, res, again));
+                with(|a| {
+                    // Another account's by now, and not to be kept as this one's.
+                    if account == a.account_seq {
+                        a.page_arrived(generation, key, res, again);
+                    }
+                });
             },
         );
     }
@@ -1289,10 +1295,14 @@ impl App {
                 g.set_collection(c);
             }
         }
-        if let Some(acc) = &self.account
-            && images::url_for(&acc.photo, self.px(ACCOUNT_ART)).as_deref() == Some(url.as_str())
+        let px = self.px(ACCOUNT_ART);
+        if self
+            .settings
+            .accounts
+            .values()
+            .any(|a| images::url_for(&a.photo, px).as_deref() == Some(url.as_str()))
         {
-            g.set_account_photo(img);
+            self.show_accounts();
         }
     }
 

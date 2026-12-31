@@ -249,10 +249,12 @@ struct App {
     library_wish: Vec<(String, Option<PlaylistCard>)>,
     playlist_rows: Rc<VecModel<SidebarPlaylist>>,
     account: Option<Account>,
-    /// Bumped on each sign-in and sign-out: a renewal that finishes after one is ignored.
+    /// Bumped when the account in use changes: what was asked for the one before is ignored.
     account_seq: u64,
     /// The sign-in browser is renewing a session YouTube turned away.
     renewing: bool,
+    /// Bumped on signing in to or out of YouTube Music: a renewal finishing after is ignored.
+    renew_seq: u64,
 
     /// Seek to this once the restored track starts.
     resume_at: Option<u64>,
@@ -508,6 +510,7 @@ fn new_app(
         playlists_seq: 0,
         account_seq: 0,
         renewing: false,
+        renew_seq: 0,
         library_wish: Vec::new(),
         page_cache: HashMap::new(),
         opened_from: None,
@@ -643,8 +646,8 @@ fn wire(ui: &AppWindow) {
     g.on_menu_chosen(|choice| {
         with(|a| a.menu_chosen(&choice));
     });
-    g.on_sign_out(|| {
-        with(|a| a.sign_out());
+    g.on_sign_out(|service| {
+        with(|a| a.sign_out(service));
     });
     g.on_restart_to_update(|| {
         update::RESTART.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1008,11 +1011,25 @@ impl App {
         self.eq_changed();
 
         self.use_service(self.settings.service);
-        let q = SavedQueue::load();
-        let ours = |t: &Track| {
-            radio::is_station(&t.video_id) || Service::of(&t.video_id) == self.settings.service
-        };
+        self.restore_queue(SavedQueue::load());
+        self.account_changed();
+        self.navigate(Route {
+            kind: PageKind::Home,
+            id: String::new(),
+            title: "Home".into(),
+        });
+    }
+
+    /// Takes up a queue where it was left, not playing yet.
+    pub(crate) fn restore_queue(&mut self, q: SavedQueue) {
+        let ui = self.ui();
+        let g = ui.global::<Ui>();
+        let service = self.client.service();
+        let ours =
+            |t: &Track| radio::is_station(&t.video_id) || Service::of(&t.video_id) == service;
         if !q.tracks.is_empty() && q.tracks.iter().all(ours) {
+            // The order it had, not one shuffled since.
+            self.player.set_shuffle(false);
             let ids: Vec<String> = q.tracks.iter().map(|t| t.video_id.clone()).collect();
             for t in q.tracks {
                 self.known
@@ -1056,13 +1073,6 @@ impl App {
         } else {
             g.set_lyrics_note("Play something to see its lyrics here.".into());
         }
-
-        self.account_changed();
-        self.navigate(Route {
-            kind: PageKind::Home,
-            id: String::new(),
-            title: "Home".into(),
-        });
     }
 
     fn attach_window(&mut self) {
@@ -1202,7 +1212,7 @@ impl App {
         let mut np = g.get_np();
         np.art = Image::default();
         g.set_np(np);
-        g.set_account_photo(Image::default());
+        self.show_accounts();
         let mut c = g.get_collection();
         c.cover = Image::default();
         c.banner = Image::default();
@@ -1240,7 +1250,7 @@ impl App {
             np.art = img;
             g.set_np(np);
         }
-        self.account_images();
+        self.show_accounts();
         for i in 0..self.playlists.len() {
             self.sidebar_cover(i);
         }

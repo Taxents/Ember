@@ -1,4 +1,5 @@
-//! Signing in and out: YouTube Music, Spotify or Apple Music, one at a time.
+//! Signing in and out, and switching: YouTube Music, Spotify and Apple Music can all be signed in
+//! to, with one of them in use. Each keeps its own queue for when it's switched back to.
 
 use crate::*;
 use music_core::audio::stream::Cancel;
@@ -7,9 +8,14 @@ use music_core::audio::stream::Cancel;
 /// signs in gives their own.
 const SPOTIFY_ID: &str = env!("SPOTIFY_CLIENT_ID");
 
-/// A sign-in under way.
+/// A sign-in under way, and how many there have been: one given up on is ignored.
 #[derive(Default)]
-pub struct SigningIn(Option<Cancel>);
+pub struct SigningIn(Option<Cancel>, u64);
+
+/// The account's name, when it has one: services that don't tell give their own.
+fn who(s: Service, a: &Account) -> &str {
+    if a.name == s.name() { "" } else { &a.name }
+}
 
 /// The services as the UI numbers them.
 pub fn number(s: Service) -> i32 {
@@ -29,9 +35,15 @@ pub fn players_dir() -> std::path::PathBuf {
 }
 
 impl App {
-    /// One of the three was picked. Spotify may want a Client ID first (`id`: the one typed).
+    /// One of the three was picked: switched to when it's signed in to, else signed in to. Spotify
+    /// may want a Client ID first (`id`: the one typed).
     pub(crate) fn sign_in_with(&mut self, n: i32, id: &str) {
         let Some(to) = service(n) else { return };
+        let there = self.client.on(to);
+        // YouTube's renews itself once in use; the others' turned away are of no use.
+        if there.signed_in() && (to == Service::YouTube || !there.session_expired()) {
+            return self.switch_to(to);
+        }
         if self.signing_in.0.is_some() {
             return;
         }
@@ -58,11 +70,14 @@ impl App {
             }
         }
         g.set_signing_in(n);
-        self.account_seq += 1;
-        self.renewing = false;
+        if to == Service::YouTube {
+            self.renew_seq += 1;
+            self.renewing = false;
+        }
         let cancel = Cancel::new();
         self.signing_in.0 = Some(cancel.clone());
-        let seq = self.account_seq;
+        self.signing_in.1 += 1;
+        let seq = self.signing_in.1;
         let (client, spotify, apple) = (
             self.client.clone(),
             self.spotify.clone(),
@@ -83,7 +98,7 @@ impl App {
     }
 
     fn signed_in(&mut self, seq: u64, to: Service, spotify_id: &str, r: music_core::Result<()>) {
-        if seq != self.account_seq {
+        if seq != self.signing_in.1 {
             return;
         }
         self.signing_in.0 = None;
@@ -93,21 +108,24 @@ impl App {
         if let Err(e) = r {
             if !matches!(e, music_core::Error::Cancelled) {
                 log::warn!("sign-in to {}: {e}", to.name());
-                g.set_sign_in_error(
-                    match &e {
-                        music_core::Error::Net(_) => {
-                            "Couldn't sign in. Check your connection.".to_string()
-                        }
-                        // These say what to do about it (no Premium, not on the app's list).
-                        music_core::Error::Unavailable(why) | music_core::Error::Refused(why)
-                            if to != Service::YouTube =>
-                        {
-                            format!("Couldn't sign in: {why}")
-                        }
-                        _ => "Sign-in didn't finish".to_string(),
+                let why = match &e {
+                    music_core::Error::Net(_) => {
+                        "Couldn't sign in. Check your connection.".to_string()
                     }
-                    .into(),
-                );
+                    // These say what to do about it (no Premium, not on the app's list).
+                    music_core::Error::Unavailable(why) | music_core::Error::Refused(why)
+                        if to != Service::YouTube =>
+                    {
+                        format!("Couldn't sign in: {why}")
+                    }
+                    _ => "Sign-in didn't finish".to_string(),
+                };
+                // Where the start screen isn't up, a toast.
+                if self.client.signed_in() && !g.get_spotify_id_wanted() {
+                    self.notify(why);
+                } else {
+                    g.set_sign_in_error(why.into());
+                }
             }
             return;
         }
@@ -115,15 +133,50 @@ impl App {
             self.settings.spotify_client_id = spotify_id.to_string();
         }
         g.set_spotify_id_wanted(false);
-        // Songs of another service can't play any more.
-        if self.player.queue().iter().any(|id| {
-            let s = Service::of(id);
-            !radio::is_station(id) && s != to
-        }) {
-            self.empty_queue();
+        self.arrive(to);
+    }
+
+    /// Puts another account that's signed in to in use.
+    fn switch_to(&mut self, to: Service) {
+        // Given up on, but for YouTube Music's: its window is closed by its own X.
+        if self.ui().global::<Ui>().get_signing_in() != 0 {
+            self.sign_in_cancel();
+        }
+        if to != self.client.service() {
+            self.arrive(to);
+        }
+    }
+
+    /// `to` is in use from here on, with the queue it had.
+    fn arrive(&mut self, to: Service) {
+        let from = self.client.service();
+        self.account_seq += 1;
+        // Changes waiting on their Undo go to the account they were made on.
+        self.close_toast();
+        // A session's songs were found on the one before.
+        self.together_leave("");
+        if from != to {
+            let ui = self.ui();
+            let g = ui.global::<Ui>();
+            self.import_again();
+            g.set_import_open(false);
+            g.set_editing(false);
+            g.set_menu_open(false);
+            g.set_naming_playlist(false);
+            self.naming_ids.clear();
+            // Its songs don't play on this one: they wait for it. Radio stations play on.
+            if self.player.queue().iter().any(|id| here::foreign(to, id)) {
+                self.saved_queue().park(from);
+                self.empty_queue();
+            }
+            // Songs still being fetched to play were the other's.
+            self.play_seq += 1;
         }
         self.use_service(to);
-        self.settings.save();
+        if from != to && self.player.queue().is_empty() {
+            self.restore_queue(SavedQueue::parked(to));
+        }
+        self.save_later();
         self.account_changed();
         self.go_home();
     }
@@ -136,7 +189,7 @@ impl App {
         match self.signing_in.0.take() {
             Some(c) => {
                 c.cancel();
-                self.account_seq += 1;
+                self.signing_in.1 += 1;
                 g.set_signing_in(-1);
             }
             None => g.set_spotify_id_wanted(false),
@@ -145,7 +198,7 @@ impl App {
 
     /// Everything from here on is this service's.
     pub(crate) fn use_service(&mut self, s: Service) {
-        self.client.use_service(s);
+        self.client = Arc::new(self.client.on(s));
         self.settings.service = s;
         self.listens = Arc::new(stats::Log::load(s));
         let can = s.can();
@@ -155,25 +208,75 @@ impl App {
         g.set_service_name(s.name().into());
         g.set_can_explore(can.explore);
         g.set_can_equalize(can.equalizer);
-        // A session's songs were found on the one before.
-        if self.together.is_some() {
-            self.together_leave("");
-        }
     }
 
-    pub(crate) fn sign_out(&mut self) {
-        let s = self.client.service();
-        self.client.sign_out();
-        self.account_seq += 1;
-        self.renewing = false;
-        if s == Service::YouTube {
-            workers::spawn(|| signin::forget(&webview_dir()));
+    /// Signs out of one of the three. When it was the one in use, another that's signed in to
+    /// takes over.
+    pub(crate) fn sign_out(&mut self, n: i32) {
+        let Some(s) = service(n) else { return };
+        self.forget_account(s);
+        if s != self.client.service() {
+            self.settings.save();
+            return self.show_accounts();
         }
+        self.account_seq += 1;
         // What's playing was that account's.
         self.together_leave("");
         self.empty_queue();
+        let next = Service::ALL
+            .into_iter()
+            .find(|s| self.client.on(*s).signed_in());
+        if let Some(next) = next {
+            return self.arrive(next);
+        }
+        self.settings.save();
         self.account_changed();
         self.go_home();
+    }
+
+    /// Forgets a sign-in and what was kept with it.
+    fn forget_account(&mut self, s: Service) {
+        self.client.on(s).sign_out();
+        self.settings.accounts.remove(&s);
+        SavedQueue::parked(s);
+        if s == Service::YouTube {
+            self.renew_seq += 1;
+            self.renewing = false;
+            workers::spawn(|| signin::forget(&webview_dir()));
+        }
+    }
+
+    /// The accounts as the switcher, Settings and the start screen show them.
+    pub(crate) fn show_accounts(&mut self) {
+        let px = self.px(ACCOUNT_ART);
+        let rows: Vec<ServiceAccount> = Service::ALL
+            .into_iter()
+            .map(|s| {
+                let connected = self.client.on(s).signed_in();
+                let known = self.settings.accounts.get(&s).filter(|_| connected);
+                let photo = known
+                    .and_then(|a| images::url_for(&a.photo, px))
+                    .filter(|_| !self.minimized)
+                    .and_then(|url| self.images.get(&url, px, image_loaded));
+                ServiceAccount {
+                    name: s.name().into(),
+                    icon: match s {
+                        Service::YouTube => "youtube",
+                        Service::Spotify => "spotify",
+                        Service::Apple => "notes",
+                    }
+                    .into(),
+                    paid: s.paid(),
+                    connected,
+                    who: known.map(|a| who(s, a)).unwrap_or_default().into(),
+                    has_photo: photo.is_some(),
+                    photo: photo.unwrap_or_default(),
+                }
+            })
+            .collect();
+        self.ui()
+            .global::<Ui>()
+            .set_accounts(ModelRc::new(VecModel::from(rows)));
     }
 
     fn go_home(&mut self) {
@@ -222,6 +325,7 @@ impl App {
         // Nothing wrong with it: it's from before songs played in Spotify's web player.
         let old = self.client.service() == Service::Spotify && self.spotify.outdated();
         self.client.sign_out();
+        self.settings.accounts.remove(&self.client.service());
         self.account_seq += 1;
         // The queue stays for signing in again.
         self.player.engine.stop();
@@ -242,7 +346,7 @@ impl App {
     /// to show.
     fn renew_session(&mut self) {
         self.renewing = true;
-        let seq = self.account_seq;
+        let seq = self.renew_seq;
         let client = self.client.yt.clone();
         // The browser runs its own message loop on its own thread.
         std::thread::spawn(move || {
@@ -263,10 +367,12 @@ impl App {
             let _ = slint::invoke_from_event_loop(move || {
                 with(|a| {
                     // Signed in or out meanwhile: that's the session now.
-                    if seq != a.account_seq {
+                    if seq != a.renew_seq {
                         return;
                     }
                     a.renewing = false;
+                    // Switched to another service meanwhile: nothing of it shows.
+                    let showing = a.client.service() == Service::YouTube;
                     match r {
                         Ok(None) => {}
                         Ok(Some(s)) => {
@@ -275,12 +381,19 @@ impl App {
                                 log::warn!("session: {e}");
                             }
                             a.client.yt.set_session(Some(s));
-                            a.account_changed();
-                            a.reload();
+                            if showing {
+                                a.account_changed();
+                                a.reload();
+                            }
                         }
                         Err(e) => {
                             log::warn!("session renewal: {e}");
-                            a.signed_out_by_service();
+                            if showing {
+                                a.signed_out_by_service();
+                            } else {
+                                a.forget_account(Service::YouTube);
+                                a.show_accounts();
+                            }
                         }
                     }
                 });

@@ -4,8 +4,9 @@ use music_core::audio::EqSettings;
 use music_core::paths::{config_dir, write_atomic};
 use music_core::player::Repeat;
 use music_core::service::Service;
-use music_core::yt::model::{Chip, Track};
+use music_core::yt::model::{Account, Chip, Track};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -43,6 +44,8 @@ pub struct Settings {
     pub listening_history: bool,
     /// The music service signed in to (last).
     pub service: Service,
+    /// Whose account each service signed in to is, as last heard: shown without asking them all.
+    pub accounts: HashMap<Service, Account>,
     /// Spotify's Client ID, when one was typed in.
     pub spotify_client_id: String,
     /// Shown under the empty search field, latest first (kept with the listening history).
@@ -70,6 +73,7 @@ impl Default for Settings {
             song_accent: true,
             listening_history: true,
             service: Service::default(),
+            accounts: HashMap::new(),
             spotify_client_id: String::new(),
             recent_searches: Vec::new(),
         }
@@ -144,6 +148,23 @@ impl SavedQueue {
 
     pub fn save(&self) {
         save("queue.json", self)
+    }
+
+    fn park_name(s: Service) -> String {
+        format!("queue-{}.json", format!("{s:?}").to_lowercase())
+    }
+
+    /// Kept while another service than `s`, whose songs these are, is in use.
+    pub fn park(&self, s: Service) {
+        save(&Self::park_name(s), self)
+    }
+
+    /// What `park` kept (nothing: an empty one), which is in use or forgotten from here on.
+    pub fn parked(s: Service) -> Self {
+        let name = Self::park_name(s);
+        let q = load(&name);
+        let _ = std::fs::remove_file(config_dir().join(name));
+        q
     }
 }
 

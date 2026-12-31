@@ -164,6 +164,18 @@ export struct Card {
     at: float,
 }
 
+// One of the three services: `who` is signed in to it, when it's connected and says. `paid`:
+// it takes a subscription.
+export struct ServiceAccount {
+    name: string,
+    icon: string,
+    paid: bool,
+    connected: bool,
+    who: string,
+    photo: image,
+    has-photo: bool,
+}
+
 export struct SidebarPlaylist {
     id: string,
     title: string,
@@ -331,7 +343,8 @@ export global Ui {
     in property <string> service-name;
     in property <bool> can-explore: true;
     in property <bool> can-equalize: true;
-    in property <string> account-name;
+    // All three, as the services are numbered.
+    in property <[ServiceAccount]> accounts;
     // A newer version is installed and runs from the next start; this restarts into it.
     in property <string> update-ready;
     callback restart-to-update();
@@ -373,14 +386,13 @@ export global Ui {
     in-out property <bool> listening-history: true;
     callback listening-history-changed(bool);
     callback clear-history();
-    in property <image> account-photo;
     in property <[SidebarPlaylist]> playlists;
-    // Which service, and Spotify's Client ID when one was typed.
+    // Which service, and Spotify's Client ID when one was typed. One that's connected is switched to.
     callback sign-in(int, string);
     callback sign-in-cancel();
     callback copy-redirect();
     callback open-spotify-dashboard();
-    callback sign-out();
+    callback sign-out(int);
 
     // The right-click menu: Rust fills it for what was clicked, the window draws it.
     in-out property <bool> menu-open;

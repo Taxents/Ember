@@ -1,38 +1,31 @@
 // Signed out: which music service to listen with. Over the whole window, on the same warm dark.
 
 import { Theme, Icon, IconButton, PillButton } from "widgets.slint";
-import { Ui } from "types.slint";
+import { Ui, ServiceAccount } from "types.slint";
 
-component ServiceButton inherits Rectangle {
-    in property <string> name;
-    in property <string> icon;
-    // The one Ember suggests.
-    in property <bool> main;
+// Pressing, hovering, the keyboard and the screen reader, the same for each way in.
+component Way inherits Rectangle {
     in property <int> number;
-    property <bool> busy: Ui.signing-in == root.number;
-    property <bool> away: Ui.signing-in >= 0 && !self.busy;
-    property <color> ink: root.main ? Theme.carbon : Theme.ivory;
-    callback clicked();
+    property <ServiceAccount> account: Ui.accounts[root.number];
+    out property <bool> connected: account.connected;
+    out property <string> icon: account.icon;
+    // Whose it is when it's connected, else what it is.
+    out property <string> name: account.name;
+    out property <string> who: account.who;
+    out property <bool> busy: Ui.signing-in == root.number;
+    property <bool> away: Ui.signing-in >= 0 && !root.busy;
+    out property <bool> lit: (ta.has-hover || fs.has-focus) && !root.away;
+    out property <bool> pressed: ta.pressed && !root.away;
     function go() {
         if Ui.signing-in < 0 {
-            root.clicked();
+            Ui.sign-in(root.number, "");
         }
     }
-    height: 60px;
-    border-radius: 16px;
-    background: root.main
-        ? (ta.pressed ? Theme.amber.darker(0.12) : ta.has-hover && !root.away ? Theme.amber.brighter(0.07) : Theme.amber)
-        : (ta.pressed ? #FFC79414 : ta.has-hover && !root.away ? #FFC7942E : #FFC7941C);
-    border-width: root.main ? 0px : 1px;
-    border-color: #F1E5D21A;
-    drop-shadow-blur: root.main ? 34px : 0px;
-    drop-shadow-offset-y: root.main ? 8px : 0px;
-    drop-shadow-color: root.main ? Theme.amber.with-alpha(0.28) : transparent;
     opacity: root.away ? 0.35 : 1;
     animate opacity { duration: Ui.reduced-motion ? 0ms : 180ms; easing: ease-out; }
-    animate background { duration: Ui.reduced-motion ? 0ms : 120ms; }
     accessible-role: button;
-    accessible-label: root.name;
+    // What the crown and the card show is said here.
+    accessible-label: root.name + (account.paid && !account.connected ? ", subscription needed" : "");
     accessible-enabled: Ui.signing-in < 0;
     accessible-action-default => {
         root.go();
@@ -53,27 +46,138 @@ component ServiceButton inherits Rectangle {
             reject
         }
     }
+    @children
     if fs.has-focus: Rectangle {
         border-radius: root.border-radius;
         border-width: 2px;
         border-color: Theme.ivory;
     }
+}
+
+// The one Ember suggests, and free: straight in.
+component MainWay inherits Way {
+    height: 72px;
+    border-radius: 20px;
+    background: root.pressed ? Theme.amber.darker(0.12) : root.lit ? Theme.amber.brighter(0.07) : Theme.amber;
+    animate background { duration: Ui.reduced-motion ? 0ms : 120ms; }
+    drop-shadow-blur: 40px;
+    drop-shadow-offset-y: 10px;
+    drop-shadow-color: Theme.amber.with-alpha(root.lit ? 0.42 : 0.28);
     Icon {
-        x: 22px;
+        x: 24px;
         name: root.icon;
-        width: 24px;
-        height: 24px;
-        color: root.ink;
+        width: 30px;
+        height: 30px;
+        color: Theme.carbon;
     }
-    Text {
-        x: 62px;
-        width: parent.width - 80px;
-        text: root.busy ? "Waiting for " + root.name + "…" : root.name;
-        color: root.ink;
-        font-size: 16px;
-        font-weight: 650;
-        vertical-alignment: center;
-        overflow: elide;
+    VerticalLayout {
+        x: 70px;
+        width: parent.width - 124px;
+        alignment: center;
+        spacing: 1px;
+        Text {
+            text: root.busy ? "Waiting for " + root.name + "…" : root.name;
+            color: Theme.carbon;
+            font-size: 19px;
+            font-weight: 700;
+            letter-spacing: -0.2px;
+            overflow: elide;
+        }
+        if root.who != "": Text {
+            text: root.who;
+            color: Theme.carbon.with-alpha(0.7);
+            font-size: 12px;
+            font-weight: 550;
+            overflow: elide;
+        }
+    }
+    if !root.busy: Icon {
+        x: parent.width - self.width - (root.lit ? 20px : 24px);
+        animate x { duration: Ui.reduced-motion ? 0ms : 160ms; easing: ease-out; }
+        name: "forward";
+        width: 20px;
+        height: 20px;
+        color: Theme.carbon;
+    }
+}
+
+// A service that takes a subscription: a bank card, crowned until it's yours (then it carries your
+// name, as a card does).
+component CardWay inherits Way {
+    in property <color> from;
+    in property <color> to;
+    // A bank card's shape.
+    height: self.width / 1.586;
+    Rectangle {
+        y: root.pressed ? 0px : root.lit ? -5px : 0px;
+        animate y { duration: Ui.reduced-motion ? 0ms : 200ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+        height: parent.height;
+        border-radius: 14px;
+        clip: true;
+        background: @linear-gradient(135deg, root.from 0%, root.to 100%);
+        // Light across it.
+        Rectangle {
+            opacity: root.lit ? 1 : 0.5;
+            animate opacity { duration: Ui.reduced-motion ? 0ms : 200ms; }
+            background: @linear-gradient(115deg, #FFFFFF00 30%, #FFFFFF14 48%, #FFFFFF00 66%);
+        }
+        Icon {
+            x: 14px;
+            y: 13px;
+            name: root.icon;
+            width: 24px;
+            height: 24px;
+            color: Theme.ivory;
+        }
+        Icon {
+            x: parent.width - self.width - 14px;
+            y: 14px;
+            name: root.connected ? "check" : "crown";
+            width: 20px;
+            height: 20px;
+            color: root.connected ? Theme.ivory : #F2C46D;
+        }
+        // The chip.
+        Rectangle {
+            x: 15px;
+            y: parent.height * 0.44;
+            width: 27px;
+            height: 20px;
+            border-radius: 4px;
+            background: @linear-gradient(135deg, #F0D08A 0%, #B98A45 100%);
+            Path {
+                width: 100%;
+                height: 100%;
+                viewbox-width: 27;
+                viewbox-height: 20;
+                stroke: #00000059;
+                stroke-width: 1px;
+                commands: "M 0 7 L 9 7 M 0 13 L 9 13 M 18 7 L 27 7 M 18 13 L 27 13 M 9 0 L 9 20 M 18 0 L 18 20";
+            }
+        }
+        Icon {
+            x: 48px;
+            y: parent.height * 0.44 + 2px;
+            name: "contactless";
+            width: 16px;
+            height: 16px;
+            color: Theme.ivory.with-alpha(0.55);
+        }
+        Text {
+            x: 15px;
+            y: parent.height - self.height - 12px;
+            width: parent.width - 30px;
+            text: root.busy ? "Waiting…" : root.who != "" ? root.who : root.name;
+            color: Theme.ivory;
+            font-size: 15px;
+            font-weight: 650;
+            overflow: elide;
+        }
+        Rectangle {
+            border-radius: parent.border-radius;
+            border-width: 1px;
+            border-color: root.lit ? #FFFFFF38 : #FFFFFF1C;
+        }
     }
 }
 
@@ -240,7 +344,7 @@ export component Welcome inherits Rectangle {
     VerticalLayout {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.preferred-height) / 2 + (1 - root.up) * 10px;
-        width: Ui.spotify-id-wanted ? 420px : 360px;
+        width: Ui.spotify-id-wanted ? 420px : 400px;
         height: self.preferred-height;
         opacity: root.up;
         animate opacity, y { duration: Ui.reduced-motion ? 0ms : 420ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
@@ -261,30 +365,23 @@ export component Welcome inherits Rectangle {
         Rectangle { height: 30px; }
 
         if !Ui.spotify-id-wanted: VerticalLayout {
-            spacing: 12px;
-            ServiceButton {
+            spacing: 22px;
+            MainWay {
                 number: 0;
-                name: "YouTube Music";
-                icon: "youtube";
-                main: true;
-                clicked => {
-                    Ui.sign-in(0, "");
-                }
             }
-            ServiceButton {
-                number: 1;
-                name: "Spotify";
-                icon: "spotify";
-                clicked => {
-                    Ui.sign-in(1, "");
+            HorizontalLayout {
+                spacing: 14px;
+                CardWay {
+                    number: 1;
+                    horizontal-stretch: 1;
+                    from: #1F5A39;
+                    to: #10261A;
                 }
-            }
-            ServiceButton {
-                number: 2;
-                name: "Apple Music";
-                icon: "notes";
-                clicked => {
-                    Ui.sign-in(2, "");
+                CardWay {
+                    number: 2;
+                    horizontal-stretch: 1;
+                    from: #7A2C3C;
+                    to: #2C1218;
                 }
             }
         }

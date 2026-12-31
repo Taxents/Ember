@@ -14,6 +14,7 @@ import { SettingsPage } from "pages/settings.slint";
 import { StatusPage } from "pages/status.slint";
 import { Stage, Room } from "stage.slint";
 import { Welcome } from "welcome.slint";
+import { AccountButton } from "accounts.slint";
 
 export { Theme }
 export { PageKind, RowKind, LyricLine, InfoLine, Card, SidebarPlaylist, TrackRow, MenuEntry, Collection, NowPlaying, PageState, Suggestion, Ui }
@@ -733,57 +734,8 @@ component Sidebar inherits Rectangle {
             }
         }
 
-        Rectangle {
-            height: 48px;
-            border-radius: 8px;
-            background: acct.has-hover ? Theme.hover : transparent;
-            acct := TouchArea {
-                x: 0;
-                width: parent.width - (root.collapsed ? 0px : 40px);
-                mouse-cursor: pointer;
-                clicked => {
-                    menu.show();
-                }
-            }
-
-            HorizontalLayout {
-                padding-left: 6px;
-                padding-right: root.collapsed ? 0px : 42px;
-                spacing: 10px;
-                Rectangle {
-                    width: 28px;
-                    Rectangle {
-                        width: 28px;
-                        height: 28px;
-                        border-radius: 14px;
-                        clip: true;
-                        background: Theme.smoke;
-                        Icon {
-                            name: "user";
-                            width: 16px;
-                            height: 16px;
-                            color: Theme.beige;
-                        }
-
-                        Image {
-                            width: 28px;
-                            height: 28px;
-                            source: Ui.account-photo;
-                            image-fit: cover;
-                        }
-                    }
-                }
-
-                if !root.collapsed: Text {
-                    text: Ui.account-name != "" ? Ui.account-name : Ui.service-name;
-                    color: Theme.ivory;
-                    font-size: 13px;
-                    font-weight: 550;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-            }
-
+        AccountButton {
+            collapsed: root.collapsed;
             if !root.collapsed: IconButton {
                 x: parent.width - self.width - 4px;
                 icon: "settings";
@@ -791,35 +743,6 @@ component Sidebar inherits Rectangle {
                 active: Ui.page.kind == PageKind.settings;
                 clicked => {
                     Ui.navigate(PageKind.settings, "", "Settings");
-                }
-            }
-
-            menu := PopupWindow {
-                x: 0;
-                y: -44px;
-                width: 180px;
-                height: 40px;
-                Rectangle {
-                    border-radius: 8px;
-                    background: Theme.float;
-                    border-width: 1px;
-                    border-color: Theme.line;
-                    drop-shadow-blur: 16px;
-                    drop-shadow-color: #00000080;
-                    so := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => {
-                            Ui.sign-out();
-                        }
-                    }
-
-                    Text {
-                        x: 14px;
-                        text: "Sign out";
-                        color: so.has-hover ? Theme.amber : Theme.ivory;
-                        font-size: 13px;
-                        vertical-alignment: center;
-                    }
                 }
             }
         }
@@ -2533,7 +2456,7 @@ export component AppWindow inherits Window {
         // The stage's keys come first, whatever has focus (a field that would take Esc for
         // itself, say): F11 opens and closes it, Esc leaves it.
         capture-key-pressed(e) => {
-            if !Ui.signed-in {
+            if !Ui.signed-in || Ui.spotify-id-wanted {
                 return reject;
             }
             if (e.text == Key.F11) {
@@ -2549,7 +2472,7 @@ export component AppWindow inherits Window {
             reject
         }
         key-pressed(e) => {
-            if !Ui.signed-in {
+            if !Ui.signed-in || Ui.spotify-id-wanted {
                 return reject;
             }
             // Any key brings up the stage's controls.
@@ -2839,7 +2762,8 @@ export component AppWindow inherits Window {
             y: max(4px, min(Ui.menu-at.y, parent.height - self.height - 8px));
         }
 
-        if !Ui.signed-in: Welcome { }
+        // Spotify's Client ID is asked for there too, whoever is signed in.
+        if !Ui.signed-in || Ui.spotify-id-wanted: Welcome { }
 
         // Naming a new playlist: a press anywhere but the field puts it away. (A click elsewhere
         // doesn't take the keyboard from it, so the field can't tell by itself.)

@@ -65,6 +65,10 @@ impl App {
     }
 
     pub(crate) fn save_queue(&self) {
+        self.saved_queue().save();
+    }
+
+    pub(crate) fn saved_queue(&self) -> SavedQueue {
         let (order, at) = self.player.up_next();
         let tracks: Vec<Track> = order
             .iter()
@@ -98,7 +102,6 @@ impl App {
                 .as_ref()
                 .map(|a| (a.seed.clone(), a.chips.clone(), a.picked)),
         }
-        .save();
     }
 
     /// Saves settings and queue a second after the last change.

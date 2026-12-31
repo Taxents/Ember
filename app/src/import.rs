@@ -786,6 +786,9 @@ impl App {
                         } else {
                             format!("Imported '{made}' with {added} songs")
                         };
+                        if here::foreign(a.client.service(), &id) {
+                            return a.notify(msg);
+                        }
                         a.notify_with(msg, "Open", move |a| {
                             a.navigate(Route {
                                 kind: PageKind::Playlist,

@@ -1,0 +1,283 @@
+// The account in use, at the foot of the sidebar, and the switcher it opens: every service, whose
+// account each has, and the one in use ticked.
+
+import { Theme, Icon, IconButton } from "widgets.slint";
+import { Ui, ServiceAccount } from "types.slint";
+
+// Someone's photo, else the service's sign.
+component Avatar inherits Rectangle {
+    in property <ServiceAccount> account;
+    // The service's sign in the photo's corner, where nothing else says which it is.
+    in property <bool> badge;
+    width: 28px;
+    height: 28px;
+    Rectangle {
+        border-radius: 14px;
+        clip: true;
+        background: Theme.smoke;
+        if !root.account.has-photo: Icon {
+            name: root.account.icon;
+            width: 17px;
+            height: 17px;
+            color: root.account.connected ? Theme.ivory : Theme.beige;
+        }
+        if root.account.has-photo: Image {
+            width: 100%;
+            height: 100%;
+            source: root.account.photo;
+            image-fit: cover;
+        }
+    }
+    if root.badge && root.account.has-photo: Rectangle {
+        x: parent.width - 12px;
+        y: parent.height - 12px;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: #17110F;
+        Icon {
+            name: root.account.icon;
+            width: 12px;
+            height: 12px;
+            color: Theme.ivory;
+        }
+    }
+}
+
+component SwitcherRow inherits Rectangle {
+    in property <ServiceAccount> account;
+    in property <int> number;
+    property <bool> busy: Ui.signing-in == root.number;
+    property <bool> current: Ui.service == root.number;
+    callback chosen();
+    function go() {
+        root.chosen();
+        // One sign-in at a time; what's connected can always be switched to.
+        if !root.current && (root.account.connected || Ui.signing-in < 0) {
+            Ui.sign-in(root.number, "");
+        }
+    }
+    height: 46px;
+    border-radius: 8px;
+    background: ta.has-hover || fs.has-focus ? Theme.fill : transparent;
+    accessible-role: button;
+    accessible-label: root.account.name + (root.account.who != "" ? ", " + root.account.who : "")
+        + (root.current ? ", in use" : !root.account.connected && root.account.paid ? ", subscription needed" : "");
+    accessible-action-default => {
+        root.go();
+    }
+    public function take-focus() {
+        fs.focus();
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.go();
+        }
+    }
+    fs := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return {
+                root.go();
+                return accept;
+            }
+            reject
+        }
+    }
+    Avatar {
+        x: 9px;
+        account: root.account;
+        opacity: root.account.connected ? 1 : 0.65;
+    }
+    VerticalLayout {
+        x: 48px;
+        width: parent.width - 84px;
+        alignment: center;
+        spacing: 1px;
+        HorizontalLayout {
+            alignment: start;
+            spacing: 6px;
+            Text {
+                text: root.account.name;
+                color: root.account.connected ? Theme.ivory : Theme.beige;
+                font-size: 13px;
+                font-weight: 550;
+            }
+            if root.account.paid && !root.account.connected: VerticalLayout {
+                alignment: center;
+                Icon {
+                    name: "crown";
+                    width: 12px;
+                    height: 12px;
+                    color: #F2C46D;
+                }
+            }
+        }
+        if root.busy || root.account.who != "": Text {
+            text: root.busy ? "Waiting…" : root.account.who;
+            color: Theme.beige;
+            font-size: 11px;
+            overflow: elide;
+        }
+    }
+    // YouTube Music's sign-in is given up on by its window's own X.
+    if root.busy && root.number > 0: IconButton {
+        x: parent.width - self.width - 5px;
+        size: 28px;
+        icon-size: 14px;
+        icon: "close";
+        tooltip: "Cancel";
+        clicked => {
+            Ui.sign-in-cancel();
+        }
+    }
+    if !root.busy && (root.current || !root.account.connected): Icon {
+        x: parent.width - self.width - 11px;
+        name: root.current ? "check" : "plus";
+        width: 16px;
+        height: 16px;
+        color: root.current ? Theme.amber : Theme.beige;
+    }
+}
+
+export component AccountButton inherits Rectangle {
+    in property <bool> collapsed;
+    property <ServiceAccount> account: Ui.accounts[Ui.service];
+    // Opened from the keyboard: the switcher has it from the start.
+    property <bool> by-key;
+    function open(by-key: bool) {
+        root.by-key = by-key;
+        menu.show();
+    }
+    height: 48px;
+    border-radius: 8px;
+    background: acct.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: "Switch account";
+    accessible-action-default => {
+        root.open(true);
+    }
+    acct := TouchArea {
+        x: 0;
+        width: parent.width - (root.collapsed ? 0px : 40px);
+        mouse-cursor: pointer;
+        clicked => {
+            root.open(false);
+        }
+    }
+    fs := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return {
+                root.open(true);
+                return accept;
+            }
+            reject
+        }
+    }
+    if fs.has-focus: Rectangle {
+        border-radius: root.border-radius;
+        border-width: 2px;
+        border-color: Theme.amber;
+    }
+    Avatar {
+        x: 6px;
+        account: root.account;
+        badge: true;
+    }
+    if !root.collapsed: VerticalLayout {
+        x: 46px;
+        width: parent.width - 88px;
+        alignment: center;
+        spacing: 1px;
+        Text {
+            text: root.account.who != "" ? root.account.who : Ui.service-name;
+            color: Theme.ivory;
+            font-size: 13px;
+            font-weight: 550;
+            overflow: elide;
+        }
+        if Ui.signing-in >= 0 || root.account.who != "": Text {
+            text: Ui.signing-in >= 0 ? "Waiting for " + Ui.accounts[Ui.signing-in].name + "…" : Ui.service-name;
+            color: Theme.beige;
+            font-size: 11px;
+            overflow: elide;
+        }
+    }
+    @children
+
+    menu := PopupWindow {
+        x: 0;
+        y: -self.height - 6px;
+        width: 244px;
+        // The three, a line and signing out.
+        height: 3 * 46px + 2 * 2px + 9px + 36px + 12px;
+        Rectangle {
+            border-radius: 12px;
+            background: Theme.float;
+            border-width: 1px;
+            border-color: Theme.line;
+            VerticalLayout {
+                padding: 6px;
+                VerticalLayout {
+                    spacing: 2px;
+                    for a[n] in Ui.accounts: SwitcherRow {
+                        account: a;
+                        number: n;
+                        chosen => {
+                            menu.close();
+                        }
+                        init => {
+                            if root.by-key && n == Ui.service {
+                                self.take-focus();
+                            }
+                        }
+                    }
+                }
+                Rectangle {
+                    height: 9px;
+                    Rectangle {
+                        width: parent.width - 18px;
+                        height: 1px;
+                        background: Theme.line;
+                    }
+                }
+                Rectangle {
+                    height: 36px;
+                    border-radius: 8px;
+                    background: so.has-hover || so-keys.has-focus ? Theme.fill : transparent;
+                    accessible-role: button;
+                    accessible-label: "Sign out";
+                    accessible-action-default => {
+                        Ui.sign-out(Ui.service);
+                    }
+                    so := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            Ui.sign-out(Ui.service);
+                        }
+                    }
+                    so-keys := FocusScope {
+                        focus-on-click: false;
+                        key-pressed(e) => {
+                            if e.text == " " || e.text == Key.Return {
+                                menu.close();
+                                Ui.sign-out(Ui.service);
+                                return accept;
+                            }
+                            reject
+                        }
+                    }
+                    Text {
+                        x: 48px;
+                        text: "Sign out";
+                        color: Theme.ivory;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}

@@ -119,15 +119,19 @@ export component SettingsPage inherits Rectangle {
             }
 
             SettingsGroup {
-                title: "Account";
-                SettingRow {
-                    last: true;
-                    title: Ui.account-name == "" || Ui.account-name == Ui.service-name ? Ui.service-name : Ui.account-name + " · " + Ui.service-name;
+                title: "Accounts";
+                for a[n] in Ui.accounts: SettingRow {
+                    last: n == Ui.accounts.length - 1;
+                    title: a.who == "" ? a.name : a.who + " · " + a.name;
                     PillButton {
-                        text: "Sign out";
+                        text: a.connected ? "Sign out" : Ui.signing-in == n ? "Waiting…" : "Connect";
                         primary: false;
                         clicked => {
-                            Ui.sign-out();
+                            if a.connected {
+                                Ui.sign-out(n);
+                            } else {
+                                Ui.sign-in(n, "");
+                            }
                         }
                     }
                 }

@@ -31,7 +31,7 @@ export global Theme {
 export component Icon inherits Path {
     in property <string> name;
     in property <color> color: Theme.ivory;
-    in property <bool> filled: name == "play" || name == "pause" || name == "next" || name == "previous" || name == "heart-filled";
+    in property <bool> filled: name == "play" || name == "pause" || name == "next" || name == "previous" || name == "heart-filled" || name == "crown";
     width: 18px;
     height: 18px;
     viewbox-width: 24;
@@ -83,6 +83,8 @@ export component Icon inherits Path {
         : name == "expand" ? "M 4 9 L 4 4 L 9 4 M 15 4 L 20 4 L 20 9 M 20 15 L 20 20 L 15 20 M 9 20 L 4 20 L 4 15"
         : name == "collapse" ? "M 9 4 L 9 9 L 4 9 M 15 4 L 15 9 L 20 9 M 20 15 L 15 15 L 15 20 M 9 20 L 9 15 L 4 15"
         : name == "more" ? "M 5 12 A 1.3 1.3 0 1 0 5 11.99 Z M 12 12 A 1.3 1.3 0 1 0 12 11.99 Z M 19 12 A 1.3 1.3 0 1 0 19 11.99 Z"
+        : name == "crown" ? "M 3 7.5 L 7.8 11.2 L 12 4.5 L 16.2 11.2 L 21 7.5 L 19.2 18.5 L 4.8 18.5 Z"
+        : name == "contactless" ? "M 7.5 8.5 A 6 6 0 0 1 7.5 15.5 M 11.5 6 A 10 10 0 0 1 11.5 18 M 15.5 3.5 A 14.5 14.5 0 0 1 15.5 20.5"
         : name == "display" ? "M 3 5 L 21 5 L 21 16 L 3 16 Z M 8 20 L 16 20 M 12 16 L 12 20"
         : "";
 }
