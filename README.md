@@ -1,33 +1,54 @@
 # Ember
 
-Free optimized music player for Windows and Mac
+Free optimized music player for Windows and Mac. YouTube Music, Spotify and Apple Music in one app
 
 ![Home](docs/screenshots/home.webp)
 
+## Your music
+
+Stay signed in to all three and switch between them in two clicks. Each keeps its own queue
+
+| | |
+|---|---|
+| **YouTube Music** | Works with a free account |
+| **Spotify** | Needs Premium, and a Spotify developer app of your own that Ember walks you through |
+| **Apple Music** | Needs a subscription |
+
 ## Fast
 
-Always under 180 MB of RAM
+Under 180 MB of RAM with YouTube Music
 
 Trims usage when minimized. Even with music playing it uses 0% CPU, 0% GPU and under 5 MB of RAM
+
 ## Features
 
 Lyrics follow along word by word, in the side panel or full screen
 
 ![Full screen](docs/screenshots/fullscreen.webp)
 
-![Lyrics](docs/screenshots/lyrics.webp)
+The whole window takes its colour from what's playing
+
+![Album](docs/screenshots/album.webp)
+
+Your top artists and songs over any time, from a history that stays on your computer
+
+![Top artists](docs/screenshots/artists.webp)
+
+Live radio from around the world, starting with stations near you
+
+![Radio](docs/screenshots/radio.webp)
 
 Advanced autoplay keeps the music going in the direction you pick
 
 ![Artist](docs/screenshots/artist.webp)
 
-Playlists come with recommended songs to add
+Playlists come with recommended songs to add, and can be imported from other services
 
 ![Playlist](docs/screenshots/playlist.webp)
 
-Listen Along with friends, perfectly in sync
+Listen Along with friends, perfectly in sync, even when they're on another service
 
-10 band equalizer with presets for bass, vocals and treble
+10 band equalizer with presets for bass, vocals and treble, for YouTube Music and Apple Music
 
 ## Download
 
