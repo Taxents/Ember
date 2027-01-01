@@ -16,9 +16,13 @@ Stay signed in to all three and switch between them in two clicks. Each keeps it
 
 ## Fast
 
-Under 180 MB of RAM with YouTube Music
+| | RAM |
+|---|---|
+| **Open** | About 145 MB |
+| **Open, with Apple Music** | About 230 MB, its player included |
+| **Minimized** | Under 5 MB |
 
-Trims usage when minimized. Even with music playing it uses 0% CPU, 0% GPU and under 5 MB of RAM
+Minimized, it uses 0% CPU and 0% GPU, even with music playing
 
 ## Features
 
