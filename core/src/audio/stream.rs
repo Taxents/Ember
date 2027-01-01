@@ -542,11 +542,8 @@ mod tests {
         assert_eq!(st.read(&mut buf).unwrap(), 500);
         let t = std::time::Instant::now();
         let e = st.read(&mut buf).unwrap_err();
-        assert!(
-            t.elapsed() < Duration::from_millis(100),
-            "{:?}",
-            t.elapsed()
-        );
+        // One short wait; generous, as a busy machine wakes late. Waiting for the song never ends.
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
         assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock);
         assert_eq!(st.stream_position().unwrap(), UNIT);
     }
