@@ -18,8 +18,8 @@ Stay signed in to all three and switch between them in two clicks. Each keeps it
 
 | | RAM |
 |---|---|
-| **Open** | About 145 MB |
-| **Open, with Apple Music** | About 230 MB, its player included |
+| **YouTube Music** | About 145 MB |
+| **Spotify or Apple Music** | About 230 MB, with the service's own player (Spotify is an estimate) |
 | **Minimized** | Under 5 MB |
 
 Minimized, it uses 0% CPU and 0% GPU, even with music playing
